@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  MACH_VERSION: 7.0.0
+  MACH_VERSION: 7.7.0
   PROFILE: ${{ inputs.profile || 'debug' }}
 
 jobs:
@@ -66,8 +66,9 @@ jobs:
         run: mach fmt --check .
       # glfw's C step cannot cross-build darwin (the Apple SDK) or link linux
       # arm64 from another host, so each runner builds its own target. glfw's
-      # darwin archive is PIC, so a darwin executable linking it is PIE
-      - run: mach test . -a '*' -p "$PROFILE" ${{ runner.os == 'macOS' && '--pie' || '' }}
+      # darwin archive is PIC, so a darwin executable linking it is PIE, which
+      # is the linkage mach gives darwin by default
+      - run: mach test . -a '*' -p "$PROFILE"
 
   gate:
     if: always()
