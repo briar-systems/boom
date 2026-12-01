@@ -268,6 +268,7 @@ use boom.graphics.vk.vk_memory_budget;
 use boom.graphics.vk.vk_wait_idle;
 use boom.graphics.volume.Volume;
 use boom.graphics.volume.VolumeFormat;
+use boom.graphics.volume.VolumeWrap;
 use boom.graphics.volume.volume_alloc;
 use boom.graphics.volume.volume_record_clear;
 use boom.graphics.volume.volume_record_general;
@@ -4257,10 +4258,10 @@ pub fun renderer_storage_buffer(r: *Renderer, size: usize) res[StorageBuffer, Er
 # height: texels along y
 # depth:  texels along z
 # format: what each texel holds
-# wrap:   whether a sample past an edge reads from the far side
+# wrap:   which axes a sample past an edge reads from the far side along
 # ret:    the volume, or why it could not be made, in which case nothing was recorded
 pub fun renderer_volume(r: *Renderer, width: u32, height: u32, depth: u32, format: VolumeFormat,
-    wrap: bool) res[Volume, Error] {
+    wrap: VolumeWrap) res[Volume, Error] {
     val open: err[Error] = between_passes(r);
     if (sel open.err) { ret res[Volume, Error].err{open.err}; }
     val made: res[Volume, Error] = volume_alloc(renderer_device(r), width, height, depth, format, wrap);

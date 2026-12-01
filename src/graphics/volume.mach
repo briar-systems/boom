@@ -13,8 +13,9 @@
 #
 # THE SAMPLER IS THE VOLUME'S. Unlike a texture, whose sampler is shared because
 # every texture of a game wants the same filtering, a volume is always filtered
-# linearly and differs only in what its edge means: a field clamps, a tiling noise
-# repeats. That is fixed at creation, so a volume carries the one sampler it needs.
+# linearly and differs only in what each edge means: a field clamps, a tiling
+# noise repeats, a ring that follows a moving point repeats across and clamps
+# up. That is fixed at creation, so a volume carries the one sampler it needs.
 #
 # Bound by renderer_dispatch_bound and pass_draw_bound: a volume written or read
 # texel by texel at STORAGE_SET binding IMAGE_BASE plus its place in the list, and
@@ -75,6 +76,23 @@ pub fun volume_vk_format(f: VolumeFormat) i32 {
 # depth:   texels along z
 # format:  what each texel holds
 # ready:   whether it was made and not yet deleted
+# Which of a volume's axes repeat past their edges, the rest clamping.
+pub rec VolumeWrap {
+    x: bool;
+    y: bool;
+    z: bool;
+}
+
+# Every axis clamping, a field.
+pub fun volume_clamped() VolumeWrap {
+    ret VolumeWrap{x: false, y: false, z: false};
+}
+
+# Every axis repeating, a tiling noise.
+pub fun volume_tiled() VolumeWrap {
+    ret VolumeWrap{x: true, y: true, z: true};
+}
+
 pub rec Volume {
     handle:  vk.Image;
     memory:  vk.DeviceMemory;
@@ -97,9 +115,10 @@ pub rec Volume {
 # height: texels along y
 # depth:  texels along z
 # format: what each texel holds
-# wrap:   whether a sample past an edge reads from the far side, as a tiling noise wants
+# wrap:   which axes a sample past an edge reads from the far side along
 # ret:    the volume, or why it could not be made, in which case nothing is left behind
-pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: VolumeFormat, wrap: bool) res[Volume, Error] {
+pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: VolumeFormat,
+    wrap: VolumeWrap) res[Volume, Error] {
     var out: Volume;
     out.ready = false;
     if (d == nil || !d.ready)                    { ret res[Volume, Error].err{Error.uninitialized{Stage.device{}}}; }
@@ -172,8 +191,6 @@ pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: Vo
         ret res[Volume, Error].err{vk_failed(VkCall.create_image_view{}, viewed)};
     }
 
-    var edge: i32 = vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (wrap) { edge = vk.SAMPLER_ADDRESS_MODE_REPEAT; }
     var si: vk.SamplerCreateInfo;
     si.sType                   = vk.STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     si.pNext                   = nil;
@@ -181,9 +198,9 @@ pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: Vo
     si.magFilter               = vk.FILTER_LINEAR;
     si.minFilter               = vk.FILTER_LINEAR;
     si.mipmapMode              = vk.SAMPLER_MIPMAP_MODE_NEAREST;
-    si.addressModeU            = edge;
-    si.addressModeV            = edge;
-    si.addressModeW            = edge;
+    si.addressModeU            = edge_mode(wrap.x);
+    si.addressModeV            = edge_mode(wrap.y);
+    si.addressModeW            = edge_mode(wrap.z);
     si.mipLodBias              = 0.0;
     si.anisotropyEnable        = vk.FALSE;
     si.maxAnisotropy           = 1.0;
@@ -206,6 +223,11 @@ pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: Vo
     out.format = format;
     out.ready  = true;
     ret res[Volume, Error].ok{out};
+}
+
+fun edge_mode(repeat: bool) i32 {
+    if (repeat) { ret vk.SAMPLER_ADDRESS_MODE_REPEAT; }
+    ret vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 }
 
 # The whole of a volume: its one level and one layer.
