@@ -65,18 +65,11 @@ pub fun volume_vk_format(f: VolumeFormat) i32 {
     ret vk.FORMAT_R16G16B16A16_SFLOAT;
 }
 
-# A volume: a 3D image in GENERAL layout, its memory, view and sampler.
-# ---
-# handle:  the image
-# memory:  memory allocated for it alone
-# view:    the 3D view a descriptor binds
-# sampler: linear filtering, clamping or repeating at the edge
-# width:   texels along x
-# height:  texels along y
-# depth:   texels along z
-# format:  what each texel holds
-# ready:   whether it was made and not yet deleted
 # Which of a volume's axes repeat past their edges, the rest clamping.
+# ---
+# x: whether x repeats
+# y: whether y repeats
+# z: whether z repeats
 pub rec VolumeWrap {
     x: bool;
     y: bool;
@@ -93,6 +86,17 @@ pub fun volume_tiled() VolumeWrap {
     ret VolumeWrap{x: true, y: true, z: true};
 }
 
+# A volume: a 3D image in GENERAL layout, its memory, view and sampler.
+# ---
+# handle:  the image
+# memory:  memory allocated for it alone
+# view:    the 3D view a descriptor binds
+# sampler: linear filtering, clamping or repeating at the edge
+# width:   texels along x
+# height:  texels along y
+# depth:   texels along z
+# format:  what each texel holds
+# ready:   whether it was made and not yet deleted
 pub rec Volume {
     handle:  vk.Image;
     memory:  vk.DeviceMemory;
