@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 - `renderer_draws_left`, `descriptors_left`, `MAX_SLOTS` and `STORAGE_MAX_BYTES`, with the ceilings they described, and `renderer_window_bgra`, since captures are always RGBA. `MAX_STORAGE_SETS` is now `SETS_PER_POOL`, and `BufferError` has no `overlap` case (#330).
 
+### Fixed
+- A darwin build links again: mach-audio is pinned where its libSystem link entry carries the name std and mach-glfw use, so `__assert_rtn` has one provider (#339).
+
 ## [0.50.0] - 2026-10-04
 
 ### Added
