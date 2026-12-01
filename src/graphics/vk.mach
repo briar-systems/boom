@@ -55,8 +55,8 @@ use boom.graphics.retire.retire_dnit;
 use boom.graphics.retire.retire_idle;
 use boom.graphics.retire.retire_init;
 use boom.graphics.retire.retire_push;
-use glfw;
 use gc: glfw.c;
+use glfw.lib.glfw;
 use glfw.vulkan.SurfaceError;
 use allo: std.allocator;
 use std.allocator.page;
@@ -69,7 +69,7 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
-use vk;
+use vk.lib.vk;
 
 # Packed API versions, as (major << 22) | (minor << 12) | patch.
 #
@@ -203,7 +203,7 @@ pub fun vk_init(v: *Vk, window: glfw.Window, app_name: str, require: *Requiremen
         enabled_count          = enabled_count + 1;
     }
 
-    $if ($mach.build.os == $mach.os.darwin) {
+    $if ($mach.build.sys == $mach.sys.darwin) {
         # VULKAN ON MACOS IS A TRANSLATION LAYER, NOT A DRIVER. Apple ships
         # Metal and no Vulkan implementation, so what runs there is MoltenVK: a
         # Vulkan front end that lowers to Metal underneath. Metal cannot express
@@ -237,7 +237,7 @@ pub fun vk_init(v: *Vk, window: glfw.Window, app_name: str, require: *Requiremen
     ici.ppEnabledLayerNames     = nil;
     ici.enabledExtensionCount   = enabled_count;
     ici.ppEnabledExtensionNames = ?enabled[0];
-    $if ($mach.build.os == $mach.os.darwin) {
+    $if ($mach.build.sys == $mach.sys.darwin) {
         # THE FLAG AND THE EXTENSION ABOVE ARE ONE THING WRITTEN IN TWO PLACES.
         # The extension is what makes this bit legal to pass, since a flag
         # belonging to an extension the instance did not enable is invalid
@@ -327,12 +327,27 @@ fun pick_format(v: *Vk) res[vk.SurfaceFormatKHR, Error] {
         ret res[vk.SurfaceFormatKHR, Error].err{vk_failed(VkCall.get_surface_formats{}, listed)};
     }
 
-    # AN sRGB SURFACE IS WHAT MAKES THE COLOUR PIPELINE CLOSE. Textures are
-    # sampled through sRGB image formats, so the shader works in linear light;
-    # an sRGB surface format is what encodes the result on write. Either variant
-    # does that, and every desktop driver offers one, so both are preferred over
-    # whatever happens to be first.
+    # TEN BITS A CHANNEL WHERE THE SURFACE OFFERS THEM. Eight bits band a smooth
+    # gradient, the sky's or a shadow's, in steps the eye sees, and four times
+    # the codes put them under what it can. The surface does not encode, so the
+    # game's last stage writes sRGB-encoded values itself, which renderer_is_srgb
+    # tells it.
     var i: u32 = 0;
+    for (i < cap) {
+        val ten: bool = formats[i].format == vk.FORMAT_A2B10G10R10_UNORM_PACK32
+            || formats[i].format == vk.FORMAT_A2R10G10B10_UNORM_PACK32;
+        if (ten && formats[i].colorSpace == vk.COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            ret res[vk.SurfaceFormatKHR, Error].ok{formats[i]};
+        }
+        i = i + 1;
+    }
+
+    # AN sRGB SURFACE IS WHAT MAKES THE COLOUR PIPELINE CLOSE otherwise. Textures
+    # are sampled through sRGB image formats, so the shader works in linear
+    # light; an sRGB surface format is what encodes the result on write. Either
+    # variant does that, and every desktop driver offers one, so both are
+    # preferred over whatever happens to be first.
+    i = 0;
     for (i < cap) {
         if (formats[i].format == vk.FORMAT_B8G8R8A8_SRGB
             || formats[i].format == vk.FORMAT_R8G8B8A8_SRGB) {

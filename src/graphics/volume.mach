@@ -1,0 +1,310 @@
+# Volumes: 3D images a compute stage writes texel by texel and any stage samples.
+#
+# A simulation's state, a field it derives for drawing, a tiling noise: each is a
+# grid of texels a dispatch writes as a storage image and a draw reads filtered,
+# the hardware doing the trilinear blend a buffer would make a stage do by hand.
+#
+# ONE LAYOUT, FOR LIFE. A volume is moved to GENERAL as it is made and never moved
+# again. GENERAL is the one layout both a storage write and a sampled read accept,
+# so a dispatch writing a volume and the draw sampling it after need only the
+# memory barrier every dispatch is already fenced by, and a game never states a
+# transition. The price, a little speed on hardware that compresses a sampled-only
+# layout, is small beside a barrier per use that a game could get wrong.
+#
+# THE SAMPLER IS THE VOLUME'S. Unlike a texture, whose sampler is shared because
+# every texture of a game wants the same filtering, a volume is always filtered
+# linearly and differs only in what each edge means: a field clamps, a tiling
+# noise repeats, a ring that follows a moving point repeats across and clamps
+# up. That is fixed at creation, so a volume carries the one sampler it needs.
+#
+# Bound by renderer_dispatch_bound and pass_draw_bound: a volume written or read
+# texel by texel at STORAGE_SET binding IMAGE_BASE plus its place in the list, and
+# one sampled at SAMPLED_BASE plus its place. See boom.graphics.compute.Bindings.
+
+use boom.graphics.buffer.pick_memory_type;
+use boom.graphics.device.Device;
+use boom.graphics.error.DeviceError;
+use boom.graphics.error.Error;
+use boom.graphics.error.ImageError;
+use boom.graphics.error.Stage;
+use boom.graphics.error.VkCall;
+use boom.graphics.error.vk_failed;
+use boom.graphics.retire.Doomed;
+use boom.graphics.retire.Release;
+use boom.graphics.vk.Vk;
+use boom.graphics.vk.vk_release;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use vk.lib.vk;
+
+# What a volume's texels hold, each a format the hardware filters and stores.
+#
+# rgba16f: four half floats, a simulation's derived fields
+# rg16f:   two half floats
+# r16f:    one half float
+# rgba8:   four bytes read as 0 to 1, a noise
+# rgba32f: four floats, a state that must not round
+pub tag VolumeFormat: u8 {
+    rgba16f;
+    rg16f;
+    r16f;
+    rgba8;
+    rgba32f;
+}
+
+# The Vulkan format of a VolumeFormat.
+pub fun volume_vk_format(f: VolumeFormat) i32 {
+    if (sel f.rg16f)   { ret vk.FORMAT_R16G16_SFLOAT; }
+    if (sel f.r16f)    { ret vk.FORMAT_R16_SFLOAT; }
+    if (sel f.rgba8)   { ret vk.FORMAT_R8G8B8A8_UNORM; }
+    if (sel f.rgba32f) { ret vk.FORMAT_R32G32B32A32_SFLOAT; }
+    ret vk.FORMAT_R16G16B16A16_SFLOAT;
+}
+
+# A volume: a 3D image in GENERAL layout, its memory, view and sampler.
+# ---
+# handle:  the image
+# memory:  memory allocated for it alone
+# view:    the 3D view a descriptor binds
+# sampler: linear filtering, clamping or repeating at the edge
+# width:   texels along x
+# height:  texels along y
+# depth:   texels along z
+# format:  what each texel holds
+# ready:   whether it was made and not yet deleted
+# Which of a volume's axes repeat past their edges, the rest clamping.
+pub rec VolumeWrap {
+    x: bool;
+    y: bool;
+    z: bool;
+}
+
+# Every axis clamping, a field.
+pub fun volume_clamped() VolumeWrap {
+    ret VolumeWrap{x: false, y: false, z: false};
+}
+
+# Every axis repeating, a tiling noise.
+pub fun volume_tiled() VolumeWrap {
+    ret VolumeWrap{x: true, y: true, z: true};
+}
+
+pub rec Volume {
+    handle:  vk.Image;
+    memory:  vk.DeviceMemory;
+    view:    vk.ImageView;
+    sampler: vk.Sampler;
+    width:   u32;
+    height:  u32;
+    depth:   u32;
+    format:  VolumeFormat;
+    ready:   bool;
+}
+
+# Make a volume's image, memory, view and sampler, its layout still UNDEFINED.
+#
+# The image is unusable until renderer_volume has moved it to GENERAL, which is
+# why a game makes a volume there and not here.
+# ---
+# d:      the device
+# width:  texels along x
+# height: texels along y
+# depth:  texels along z
+# format: what each texel holds
+# wrap:   which axes a sample past an edge reads from the far side along
+# ret:    the volume, or why it could not be made, in which case nothing is left behind
+pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: VolumeFormat,
+    wrap: VolumeWrap) res[Volume, Error] {
+    var out: Volume;
+    out.ready = false;
+    if (d == nil || !d.ready)                    { ret res[Volume, Error].err{Error.uninitialized{Stage.device{}}}; }
+    if (width == 0 || height == 0 || depth == 0) { ret res[Volume, Error].err{Error.image{ImageError.empty{}}}; }
+    val v: *Vk = d.vk;
+
+    var ci: vk.ImageCreateInfo;
+    ci.sType                 = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.pNext                 = nil;
+    ci.flags                 = 0;
+    ci.imageType             = vk.IMAGE_TYPE_3D;
+    ci.format                = volume_vk_format(format);
+    ci.extent.width          = width;
+    ci.extent.height         = height;
+    ci.extent.depth          = depth;
+    ci.mipLevels             = 1;
+    ci.arrayLayers           = 1;
+    ci.samples               = vk.SAMPLE_COUNT_1_BIT::i32;
+    ci.tiling                = vk.IMAGE_TILING_OPTIMAL;
+    ci.usage                 = vk.IMAGE_USAGE_STORAGE_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode           = vk.SHARING_MODE_EXCLUSIVE;
+    ci.queueFamilyIndexCount = 0;
+    ci.pQueueFamilyIndices   = nil;
+    ci.initialLayout         = vk.IMAGE_LAYOUT_UNDEFINED;
+    val created: i32 = vk.vkCreateImage(v.device, ?ci, nil, ?out.handle);
+    if (created != vk.SUCCESS) { ret res[Volume, Error].err{vk_failed(VkCall.create_image{}, created)}; }
+
+    var req: vk.MemoryRequirements;
+    vk.vkGetImageMemoryRequirements(v.device, out.handle, ?req);
+    var props: vk.PhysicalDeviceMemoryProperties;
+    vk.vkGetPhysicalDeviceMemoryProperties(v.physical, ?props);
+    val index: opt[u32] = pick_memory_type(?props, req.memoryTypeBits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (sel index.none) {
+        volume_release(?out, v, Release.now{});
+        ret res[Volume, Error].err{Error.device{DeviceError.no_memory_type{}}};
+    }
+    var ai: vk.MemoryAllocateInfo;
+    ai.sType           = vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext           = nil;
+    ai.allocationSize  = req.size;
+    ai.memoryTypeIndex = index.some;
+    val allocated: i32 = vk.vkAllocateMemory(v.device, ?ai, nil, ?out.memory);
+    if (allocated != vk.SUCCESS) {
+        out.memory = nil;
+        volume_release(?out, v, Release.now{});
+        ret res[Volume, Error].err{vk_failed(VkCall.allocate_memory{}, allocated)};
+    }
+    val bound: i32 = vk.vkBindImageMemory(v.device, out.handle, out.memory, 0);
+    if (bound != vk.SUCCESS) {
+        volume_release(?out, v, Release.now{});
+        ret res[Volume, Error].err{vk_failed(VkCall.bind_image_memory{}, bound)};
+    }
+
+    var vci: vk.ImageViewCreateInfo;
+    vci.sType            = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.pNext            = nil;
+    vci.flags            = 0;
+    vci.image            = out.handle;
+    vci.viewType         = vk.IMAGE_VIEW_TYPE_3D;
+    vci.format           = ci.format;
+    vci.components.r     = vk.COMPONENT_SWIZZLE_IDENTITY;
+    vci.components.g     = vk.COMPONENT_SWIZZLE_IDENTITY;
+    vci.components.b     = vk.COMPONENT_SWIZZLE_IDENTITY;
+    vci.components.a     = vk.COMPONENT_SWIZZLE_IDENTITY;
+    vci.subresourceRange = volume_range();
+    val viewed: i32 = vk.vkCreateImageView(v.device, ?vci, nil, ?out.view);
+    if (viewed != vk.SUCCESS) {
+        out.view = nil;
+        volume_release(?out, v, Release.now{});
+        ret res[Volume, Error].err{vk_failed(VkCall.create_image_view{}, viewed)};
+    }
+
+    var si: vk.SamplerCreateInfo;
+    si.sType                   = vk.STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.pNext                   = nil;
+    si.flags                   = 0;
+    si.magFilter               = vk.FILTER_LINEAR;
+    si.minFilter               = vk.FILTER_LINEAR;
+    si.mipmapMode              = vk.SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU            = edge_mode(wrap.x);
+    si.addressModeV            = edge_mode(wrap.y);
+    si.addressModeW            = edge_mode(wrap.z);
+    si.mipLodBias              = 0.0;
+    si.anisotropyEnable        = vk.FALSE;
+    si.maxAnisotropy           = 1.0;
+    si.compareEnable           = vk.FALSE;
+    si.compareOp               = vk.COMPARE_OP_ALWAYS;
+    si.minLod                  = 0.0;
+    si.maxLod                  = 0.0;
+    si.borderColor             = vk.BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    si.unnormalizedCoordinates = vk.FALSE;
+    val sampled: i32 = vk.vkCreateSampler(v.device, ?si, nil, ?out.sampler);
+    if (sampled != vk.SUCCESS) {
+        out.sampler = nil;
+        volume_release(?out, v, Release.now{});
+        ret res[Volume, Error].err{vk_failed(VkCall.create_sampler{}, sampled)};
+    }
+
+    out.width  = width;
+    out.height = height;
+    out.depth  = depth;
+    out.format = format;
+    out.ready  = true;
+    ret res[Volume, Error].ok{out};
+}
+
+fun edge_mode(repeat: bool) i32 {
+    if (repeat) { ret vk.SAMPLER_ADDRESS_MODE_REPEAT; }
+    ret vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+}
+
+# The whole of a volume: its one level and one layer.
+pub fun volume_range() vk.ImageSubresourceRange {
+    var r: vk.ImageSubresourceRange;
+    r.aspectMask     = vk.IMAGE_ASPECT_COLOR_BIT;
+    r.baseMipLevel   = 0;
+    r.levelCount     = 1;
+    r.baseArrayLayer = 0;
+    r.layerCount     = 1;
+    ret r;
+}
+
+# Record a volume's move from UNDEFINED to GENERAL, ahead of everything that uses it.
+pub fun volume_record_general(cmd: vk.CommandBuffer, v: *Volume) {
+    var b: vk.ImageMemoryBarrier;
+    b.sType               = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.pNext               = nil;
+    b.srcAccessMask       = 0;
+    b.dstAccessMask       = vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT;
+    b.oldLayout           = vk.IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout           = vk.IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED;
+    b.image               = v.handle;
+    b.subresourceRange    = volume_range();
+    vk.vkCmdPipelineBarrier(cmd, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        vk.PIPELINE_STAGE_TRANSFER_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        | vk.PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nil, 0, nil, 1, ?b);
+}
+
+# Record a volume cleared to zero, in GENERAL.
+pub fun volume_record_clear(cmd: vk.CommandBuffer, v: *Volume) {
+    var zero: vk.ClearColorValue;
+    zero.float32 = [4]f32{0.0, 0.0, 0.0, 0.0};
+    var range: vk.ImageSubresourceRange = volume_range();
+    vk.vkCmdClearColorImage(cmd, v.handle, vk.IMAGE_LAYOUT_GENERAL, ?zero, 1, ?range);
+}
+
+# Delete a volume once the frames that may use it have finished.
+pub fun volume_delete(d: *Device, v: *Volume) {
+    if (d == nil || !d.ready || !v.ready) { ret; }
+    volume_release(v, d.vk, Release.retired{});
+}
+
+fun volume_release(v: *Volume, k: *Vk, how: Release) {
+    if (v.sampler != nil) {
+        vk_release(k, Doomed.sampler{v.sampler}, how);
+        v.sampler = nil;
+    }
+    if (v.view != nil) {
+        vk_release(k, Doomed.view{v.view}, how);
+        v.view = nil;
+    }
+    if (v.handle != nil) {
+        vk_release(k, Doomed.image{v.handle}, how);
+        v.handle = nil;
+    }
+    if (v.memory != nil) {
+        vk_release(k, Doomed.memory{v.memory}, how);
+        v.memory = nil;
+    }
+    v.ready = false;
+}
+
+# Bytes a texel of a format holds.
+pub fun volume_texel_bytes(f: VolumeFormat) usize {
+    if (sel f.rg16f)   { ret 4; }
+    if (sel f.r16f)    { ret 2; }
+    if (sel f.rgba8)   { ret 4; }
+    if (sel f.rgba32f) { ret 16; }
+    ret 8;
+}
+
+test volume__formats_are_distinct_and_sized {
+    if (volume_vk_format(VolumeFormat.rgba16f{}) != vk.FORMAT_R16G16B16A16_SFLOAT) { ret 1; }
+    if (volume_vk_format(VolumeFormat.rgba32f{}) != vk.FORMAT_R32G32B32A32_SFLOAT) { ret 2; }
+    if (volume_texel_bytes(VolumeFormat.rgba16f{}) != 8)                           { ret 3; }
+    if (volume_texel_bytes(VolumeFormat.r16f{}) != 2)                              { ret 4; }
+}

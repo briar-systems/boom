@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-01
+
+### Added
+- Volumes (#331): a `Volume` is a 3D image a dispatch writes texel by texel and any stage samples filtered, made in a frame by `renderer_volume` in a `VolumeFormat` and deleted with `volume_delete`. It stays in GENERAL layout for life, so a game states no transition, and carries its own linear sampler whose `VolumeWrap` repeats or clamps each axis (`volume_clamped()`, `volume_tiled()`).
+- STORAGE_SET holds four storage image bindings from `IMAGE_BASE` (16) and eight sampled ones from `SAMPLED_BASE` (20) past its buffers. A `Bindings` names a call's buffers and volumes for `renderer_dispatch_bound` and `pass_draw_bound`, and a missing or excess volume is refused with an `ImageError` (#331).
+- `renderer_buffer_copy` copies one storage buffer into another in the frame, for growing a buffer, and `renderer_readback_target` reads a render target's attachment back in its native format (#330).
+- `demo/swarm`, a 3D stress test of up to four million lit bodies run through compute and an instanced pull, a CPU upload, or a draw call per body, with a blit panel of frame costs and load controls and a ramp that finds where frames miss a budget (#326).
+
+### Changed
+- boom builds with mach 7. Its manifests use mach 7 keys, shaders use the `gpu.*` attributes, dependencies follow their dev branches, and dependencies are imported by source path (#324).
+- Storage sets, descriptor slot and palette blocks and the per-frame storage buffer grow from the device instead of stopping at fixed ceilings, so a frame's draws are no longer capped and a scene issuing thousands never starves the overlay after it (#330).
+- `renderer_buffer_update_batch` lands writes in the order given, a later write over an earlier one landing after it, instead of refusing a batch whose writes overlap (#330).
+- The surface prefers a 10-bit format with an sRGB colour space where offered, and a window capture is RGBA at eight bits a channel whatever the surface packs (#330).
+- `record_barrier` is public (#330).
+- blit is pinned at 0.14.0 (#332).
+
+### Removed
+- `renderer_draws_left`, `descriptors_left`, `MAX_SLOTS` and `STORAGE_MAX_BYTES`, with the ceilings they described, and `renderer_window_bgra`, since captures are always RGBA. `MAX_STORAGE_SETS` is now `SETS_PER_POOL`, and `BufferError` has no `overlap` case (#330).
+
 ## [0.50.0] - 2026-10-04
 
 ### Added

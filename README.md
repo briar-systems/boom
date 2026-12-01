@@ -31,35 +31,38 @@ use std.runtime;
 use std.chrono.duration.SECOND;
 use std.types.result.res;
 use std.types.error.err;
-use boom;
+use app: boom.app;
+use context: boom.context;
+use engine: boom.engine;
+use window: boom.window;
 
-fun tick(ctx: *boom.context.Context) { }              # fixed-rate update
-fun draw(ctx: *boom.context.Context) { }              # render, uses ctx.alpha
+fun tick(ctx: *context.Context) { }              # fixed-rate update
+fun draw(ctx: *context.Context) { }              # render, uses ctx.alpha
 
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
-    var ctx: boom.context.Context;
-    val cfg: boom.context.Config = boom.context.Config{
+    var ctx: context.Context;
+    val cfg: context.Config = context.Config{
         width:     1280,
         height:    720,
         title:     "example",
         fixed_dt:  SECOND / 60,      # 60 Hz update
         max_frame: SECOND / 4,       # spiral-of-death clamp
         frame_dt:  0,                # wall clock; pin for deterministic probes
-        mode:      boom.window.WindowMode.windowed{},
+        mode:      window.WindowMode.windowed{},
     };
-    val started: err[boom.context.ContextError] = boom.context.context_init(?ctx, cfg);
+    val started: err[context.ContextError] = context.context_init(?ctx, cfg);
     if (sel started.err) { ret 1; }
 
-    var app: boom.app.App = boom.app.App{
-        f_init:     nil::fun(*boom.context.Context),
-        f_tick:     tick,
-        f_draw:     draw,
-        f_dnit: nil::fun(*boom.context.Context),
+    var hooks: app.App = app.App{
+        f_init: nil::fun(*context.Context),
+        f_tick: tick,
+        f_draw: draw,
+        f_dnit: nil::fun(*context.Context),
     };
-    val ran: res[i64, boom.engine.EngineError] = boom.engine.run(?ctx, ?app);
+    val ran: res[i64, engine.EngineError] = engine.run(?ctx, ?hooks);
 
-    val closed: err[boom.context.ContextError] = boom.context.context_shutdown(?ctx);
+    val closed: err[context.ContextError] = context.context_shutdown(?ctx);
     if (sel closed.err) { ret 1; }
     if (sel ran.err) { ret 1; }
     ret ran.ok;
@@ -165,8 +168,11 @@ library artifact's requirements travel with the dependency.
 
 **Every draw takes a uniform slot.** A Vulkan draw reads a buffer range that
 must already hold its values when the command buffer executes, so each draw
-writes its own slot of a per-frame ring. A frame therefore has a bounded number
-of draws, and `renderer_dropped` reports any it refused rather than letting them
+writes its own slot of a per-frame ring. The ring's blocks grow on demand, as
+do the descriptor blocks and storage sets behind them and the per-frame storage
+buffer, up to the device's own limits rather than a ceiling of boom's, so a
+scene issuing draws by the thousand never starves the overlay drawn after it.
+`renderer_dropped` reports any draw refused for memory rather than letting it
 silently not appear.
 
 **A game's own shading has two budgets, and the difference between them
@@ -256,9 +262,11 @@ work that would otherwise still be in flight.
 belongs to the presentation engine, so there is no reading back what was shown.
 `renderer_capture` instead arms a copy of the frame being drawn, taken between
 its last pass and the present, and `renderer_end_frame` delivers it into the
-caller's buffer of `renderer_window_bytes` bytes in the swapchain's packed
-format (`renderer_window_bgra` gives the order, and unlike a target the bytes
-are what the display receives, not decoded). It waits for that frame, so it
+caller's buffer of `renderer_window_bytes` bytes as RGBA at eight bits a
+channel, whatever the swapchain packs (unlike a target the values are what the
+display receives, not decoded). The surface is 10-bit where the device offers
+one with an sRGB colour space, so a game's last stage writes sRGB-encoded values
+itself when `renderer_is_srgb` says the surface does not encode. It waits for that frame, so it
 costs the overlap with the next. A surface may withhold `TRANSFER_SRC` on its
 images and then the window cannot be read at all: `renderer_window_readable`
 says so, and the capture is refused with `RendererError.window_readback`. boom
@@ -418,16 +426,33 @@ built into a pipeline, and both are created against the `Device` like any other
 resource. Between passes a frame records `renderer_buffer_update` (a step's
 parameters), `renderer_dispatch` or `renderer_dispatch_indirect` (the step), and
 `renderer_readback` (a few bytes back to the CPU, taken with
-`renderer_readback_take` a couple of frames later, never stalling). A pass then
+`renderer_readback_take` a couple of frames later, never stalling).
+`renderer_buffer_update_batch` lands many writes with one copy, in the order
+given, so a later write over an earlier one wins. `renderer_buffer_copy` copies
+one storage buffer into another in the frame, for growing a buffer, and
+`renderer_readback_target` reads a render target's attachment back in its
+native format. A pass then
 draws straight from the buffers with `pass_draw_storage` or
 `pass_draw_storage_indirect`, whose vertex stage places each vertex from its
 `vertex_index`, `instance_index` and the buffers, with no mesh at all.
 
 Every call takes its buffers as a list, and the buffer at index n arrives at
-`#[storage(1, n)]` in whichever stage reads it: `STORAGE_SET` is set 1 for a
+`#[gpu.storage(1, n)]` in whichever stage reads it: `STORAGE_SET` is set 1 for a
 dispatch and a draw alike. The renderer puts a barrier on each side of every
 dispatch, update and readback, so what a dispatch writes is what the passes
 after it draw, and a game never states a stage or an access mask.
+
+A `Volume` is a 3D image a dispatch writes texel by texel and any stage samples
+filtered, made in a frame by `renderer_volume` in one of the `VolumeFormat`s and
+deleted with `volume_delete`. It sits in GENERAL layout for life, so the barrier
+around every dispatch orders it and a game states no transition, and it carries
+its own linear sampler whose `VolumeWrap` repeats or clamps each axis
+(`volume_clamped()` for a field, `volume_tiled()` for a tiling noise). A
+`Bindings` names a call's buffers and volumes for `renderer_dispatch_bound` and
+`pass_draw_bound`: buffer n arrives at `#[gpu.storage(1, n)]`, a volume written
+or read texel by texel at `IMAGE_BASE` (16) plus its place in the list, and a
+sampled one at `SAMPLED_BASE` (20) plus its place, up to `MAX_IMAGE_BINDINGS`
+and `MAX_SAMPLED_BINDINGS`.
 
 ```mach
 # once
@@ -446,9 +471,7 @@ gfx.pass_draw_storage(?p, ?drawn[0], 1, 6, cell_count, ?mat, ?xf, ?cell_shader);
 
 `demo/compute` steps a pool of cells twice, once from counts the first step
 wrote, reads the pool and its activity flags back, and checks the pixels the
-pulled draw covered. Storage images, workgroup shared memory, barriers inside a
-stage and atomics wait on compiler support
-([mach#4252](https://github.com/briar-systems/mach/issues/4252)).
+pulled draw covered.
 
 ### blit
 
@@ -515,6 +538,20 @@ span. Idle, it draws no frames. Its `--check`
 mode reads back text at 100% and at 200%, a span boom filled and a quad cut to
 its scissor.
 
+`demo/swarm` is a 3D stress test meant to be pushed past what the engine
+handles: up to four million lit, spinning solids streaming around wandering
+gravity wells, lit by up to 256 orbiting point lights, under a camera that
+circles and can be dragged and zoomed. Three paths run the same swarm through
+different parts of the engine: a compute stage steps it for one instanced
+`pass_draw_storage` pull, the CPU steps it and uploads the state through
+`renderer_buffer_update_batch` for that draw, or the CPU steps it and submits
+every body as a `pass_draw_shaded` of its own. A blit panel reads out the frame rate and a frame time chart, triangles,
+draw, drop, cull and held-back counts, bytes uploaded, CPU time per section and
+GPU timer ranges, and carries a control for every load knob: path, count, shape,
+size, lights, glow, fog and camera orbit. `--ramp` grows the swarm until frames
+miss a budget and keeps the largest count that held it, and `--bench SECONDS`
+does that unpaced and prints the result.
+
 ## Consuming boom
 
 boom builds on several ecosystem libraries: `std`, `glfw`, `vk`, `audio`,
@@ -524,21 +561,22 @@ anything else its own source imports directly, under the project id:
 ```toml
 [dep.boom]
 git = "https://github.com/briar-systems/boom"
-ref = "tag/v0.34.0"
+ref = "branch/dev"
 ```
 
-`mach dep add . boom --git https://github.com/briar-systems/boom --ref tag/v0.34.0`
-writes that stanza (`--version ^0.34` declares boom by range instead) and
-realizes boom's whole closure one level deep under the consumer's `dep/`. boom
-declares each library by version range, pinned by its gitlink, and mach 5.9
-seeds those transitive ranges from boom's pins. The root's declarations win over every pin beneath them, so a
-root that also declares `std` (every `mach init` root does, by range) decides
-the std the whole closure builds against. boom declares `std` by range for
-that reason, and a root pinning `std` to a release older than boom's range is
-how a build fails inside `dep/boom` (#184).
+`mach dep add . boom --git https://github.com/briar-systems/boom --ref branch/dev`
+writes that stanza (`--range ^0.50` declares boom by range instead, once a
+release built on mach 7 exists) and realizes boom's whole closure one level deep
+under the consumer's `dep/`. boom follows the `dev` branch of each library it
+depends on until those libraries release on mach 7, pinned by its gitlinks. A
+root's `ref` or `path` declaration overrides every requirer beneath it, so a
+root that also declares `std` (every `mach init` root does) decides the std the
+whole closure builds against, and a root pinning a `std` older than the one boom
+needs is how a build fails inside `dep/boom` (#184).
 
-boom's library artifact is the default, so `use boom;` binds `boom.lib.boom`,
-and a subsystem is reached directly as `use gfx: boom.graphics;`.
+A module is imported by its source path under the project id, so a subsystem
+is reached as `use gfx: boom.graphics;`. `src/lib/boom.mach` is the library
+artifact's entry, not an import surface.
 
 ## Building
 
@@ -549,7 +587,8 @@ mach test .
 mach test . -a tests
 ```
 
-boom requires mach 6 and builds against std 9. mach tests one artifact's
+boom requires mach 7 and builds against std's `dev` branch until std 10 is
+released. mach tests one artifact's
 closure, so the text fixture, which the library does not reach,
 runs under the test-only `tests` artifact. `test/selections/verify.sh` fails
 when a test declared under `src` is collected by neither run on any target.
@@ -560,8 +599,9 @@ and carries no pin of its own, so it resolves with
 `cd demo/cube && mach dep update . --all` before `mach build .`.
 
 The built-in shaders are the `shader-*` artifacts on the `spirv` target, which
-`mach build .` produces before the library that embeds them. To build or
-validate them on their own:
+`mach build .` produces before the library that embeds them. `mach check .`
+does not build, so on a fresh tree it needs those modules built first. To build
+or validate them on their own:
 
 ```sh
 mach build . --target spirv --profile release

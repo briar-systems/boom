@@ -14,7 +14,7 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
-use vk;
+use vk.lib.vk;
 
 # The most storage buffers one dispatch or storage draw binds on any device.
 #
@@ -25,6 +25,19 @@ use vk;
 # device's own counts are max_dispatch_bindings and max_draw_bindings, which are
 # never more than this.
 pub val MAX_STORAGE_BINDINGS: usize = 16;
+
+# Where a STORAGE_SET's volumes sit, past its buffers, and how many of each kind.
+#
+# A volume written or read texel by texel sits at IMAGE_BASE plus its place in a
+# call's list, and a sampled one at SAMPLED_BASE plus its place. The counts stay
+# within what Vulkan guarantees every device's stages, four storage images and
+# sixteen sampled ones, so no device's limits narrow them. See boom.graphics.volume.
+pub val IMAGE_BASE:           usize = 16;
+pub val MAX_IMAGE_BINDINGS:   usize = 4;
+pub val SAMPLED_BASE:         usize = 20;
+pub val MAX_SAMPLED_BINDINGS: usize = 8;
+# every binding a STORAGE_SET layout may hold
+pub val MAX_SET_BINDINGS: usize = 28;
 
 # The storage buffers set 0 of every draw already shows its vertex and fragment
 # stages: the joint palette and the frame storage.

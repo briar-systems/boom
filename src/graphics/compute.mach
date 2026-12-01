@@ -51,12 +51,17 @@ use boom.graphics.buffer.oneshot_submit;
 use boom.graphics.device.Device;
 use boom.graphics.error.BufferError;
 use boom.graphics.error.Error;
+use boom.graphics.error.ImageError;
 use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.frame.MAX_FRAMES_IN_FLIGHT;
+use boom.graphics.limits.IMAGE_BASE;
+use boom.graphics.limits.MAX_IMAGE_BINDINGS;
+use boom.graphics.limits.MAX_SAMPLED_BINDINGS;
 use boom.graphics.limits.MAX_STORAGE_BINDINGS;
+use boom.graphics.limits.SAMPLED_BASE;
 use boom.graphics.pipeline.STORAGE_SET;
 use boom.graphics.pipeline.create_set_layout;
 use boom.graphics.pipeline.shader_module;
@@ -67,7 +72,12 @@ use boom.graphics.retire.Release;
 use boom.graphics.spirv.COMPUTE_ENTRY;
 use boom.graphics.vk.Vk;
 use boom.graphics.vk.vk_release;
+use boom.graphics.volume.Volume;
+use A: std.allocator;
+use std.allocator.page;
 use std.collections.sort;
+use std.collections.vector;
+use std.collections.vector.Vector;
 use mem: std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -76,11 +86,11 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-use vk;
+use vk.lib.vk;
 
-# How many storage binding sets one frame may take: one per dispatch and one per
-# storage draw.
-pub val MAX_STORAGE_SETS: usize = 256;
+# How many storage binding sets one descriptor pool holds. A frame that takes
+# more adds another pool, so this sizes an allocation and limits nothing.
+pub val SETS_PER_POOL: usize = 256;
 
 # The size of the arguments an indirect dispatch reads: three u32 group counts.
 pub val DISPATCH_ARGS_BYTES: usize = 12;
@@ -335,14 +345,12 @@ pub rec BufferWrite {
 
 # Lay out a batch of writes into a buffer of size bytes as copy regions.
 #
-# Each write becomes regions[i], its bytes staged at the running total of the
-# writes before it, so the staged bytes are the writes back to back. Refused,
-# with regions left meaningless, when a write is empty, unaligned or past the
-# end, or when two writes cover the same bytes: one copy's regions land in no
-# defined order, so an overlap would leave either write's bytes.
+# Each write becomes regions[i], in the order given, its bytes staged at the
+# running total of the writes before it, so the staged bytes are the writes back
+# to back. Refused, with regions left meaningless, when a write is empty,
+# unaligned or past the end.
 # ---
-# regions: room for count, and the sort scratch for the overlap check
-# ret:     the bytes to stage
+# ret: the bytes to stage
 pub fun batch_plan(size: usize, writes: *BufferWrite, count: usize, regions: *vk.BufferCopy) res[usize, Error] {
     var total: usize = 0;
     var i:     usize = 0;
@@ -357,16 +365,49 @@ pub fun batch_plan(size: usize, writes: *BufferWrite, count: usize, regions: *vk
         total                = total + w.len;
         i                    = i + 1;
     }
-
-    sort.sort_by[vk.BufferCopy](regions, count, by_destination);
-    i = 1;
-    for (i < count) {
-        if (regions[i - 1].dstOffset + regions[i - 1].size > regions[i].dstOffset) {
-            ret res[usize, Error].err{Error.buffer{BufferError.overlap{regions[i].dstOffset}}};
-        }
-        i = i + 1;
-    }
     ret res[usize, Error].ok{total};
+}
+
+fun crosses(a: *vk.BufferCopy, b: *vk.BufferCopy) bool {
+    ret a.dstOffset < b.dstOffset + b.size && b.dstOffset < a.dstOffset + a.size;
+}
+
+# Where the run of regions starting at from ends: the regions of one copy land in
+# no defined order, so a run stops before a region covering bytes an earlier one
+# of the run covers, and the later write lands after it, as it was given.
+#
+# Whether any two regions cross is found once by sorting a copy into sorted;
+# only a batch that has some is cut into runs region by region.
+# ---
+# regions: the batch, in the order given
+# sorted:  room for count regions
+# ret:     one past the run's last region
+pub fun batch_run(regions: *vk.BufferCopy, from: usize, count: usize, sorted: *vk.BufferCopy) usize {
+    if (from == 0) {
+        var i: usize = 0;
+        for (i < count) {
+            sorted[i] = regions[i];
+            i         = i + 1;
+        }
+        sort.sort_by[vk.BufferCopy](sorted, count, by_destination);
+        var crossed: bool = false;
+        i = 1;
+        for (i < count) {
+            if (sorted[i - 1].dstOffset + sorted[i - 1].size > sorted[i].dstOffset) { crossed = true; }
+            i = i + 1;
+        }
+        if (!crossed) { ret count; }
+    }
+    var to: usize = from + 1;
+    for (to < count) {
+        var k: usize = from;
+        for (k < to) {
+            if (crosses(?regions[k], ?regions[to])) { ret to; }
+            k = k + 1;
+        }
+        to = to + 1;
+    }
+    ret count;
 }
 
 fun by_destination(a: *vk.BufferCopy, b: *vk.BufferCopy) i64 {
@@ -389,6 +430,53 @@ pub fun storage_bindings_valid(buffers: **StorageBuffer, count: usize, allowed: 
     for (i < count) {
         val b: *StorageBuffer = buffers[i];
         if (b == nil || !b.ready) { ret err[Error].err{Error.buffer{BufferError.bindings{i}}}; }
+        i = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# What one dispatch or storage draw binds at STORAGE_SET.
+#
+# Buffers at bindings 0 up, volumes written or read texel by texel at IMAGE_BASE
+# up, and sampled volumes at SAMPLED_BASE up, each the one at index n at its
+# base plus n. A list may be empty, its pointer nil.
+# ---
+# buffers:       the storage buffers
+# count:         how many
+# images:        the volumes bound as storage images
+# image_count:   how many
+# sampled:       the volumes bound sampled, through their own samplers
+# sampled_count: how many
+pub rec Bindings {
+    buffers:       **StorageBuffer;
+    count:         usize;
+    images:        **Volume;
+    image_count:   usize;
+    sampled:       **Volume;
+    sampled_count: usize;
+}
+
+# Bindings of buffers alone.
+pub fun bindings_of(buffers: **StorageBuffer, count: usize) Bindings {
+    ret Bindings{buffers: buffers, count: count};
+}
+
+# Whether every list of a Bindings can be bound by a call allowed that many buffers.
+pub fun bindings_valid(b: *Bindings, allowed: usize) err[Error] {
+    val bufs: err[Error] = storage_bindings_valid(b.buffers, b.count, allowed);
+    if (sel bufs.err) { ret bufs; }
+    val imgs: err[Error] = volumes_valid(b.images, b.image_count, MAX_IMAGE_BINDINGS);
+    if (sel imgs.err) { ret imgs; }
+    ret volumes_valid(b.sampled, b.sampled_count, MAX_SAMPLED_BINDINGS);
+}
+
+fun volumes_valid(list: **Volume, count: usize, allowed: usize) err[Error] {
+    if (count > allowed)          { ret err[Error].err{Error.image{ImageError.too_many{count}}}; }
+    if (count > 0 && list == nil) { ret err[Error].err{Error.image{ImageError.volumes{count}}}; }
+    var i: usize = 0;
+    for (i < count) {
+        val v: *Volume = list[i];
+        if (v == nil || !v.ready) { ret err[Error].err{Error.image{ImageError.volumes{i}}}; }
         i = i + 1;
     }
     ret err[Error].ok{};
@@ -530,8 +618,8 @@ fun compute_release(c: *Compute, v: *Vk, how: Release) {
 # len:    bytes per copy
 # ready:  whether it was created and not yet deleted
 pub rec Readback {
-    slots:  [2]Buffer;
-    serial: [2]u64;
+    slots:  [MAX_FRAMES_IN_FLIGHT]Buffer;
+    serial: [MAX_FRAMES_IN_FLIGHT]u64;
     taken:  u64;
     len:    usize;
     ready:  bool;
@@ -607,101 +695,196 @@ pub fun readback_ready(rb: *Readback, completed: u64) opt[usize] {
 
 # The per-frame descriptor sets that bind a game's storage buffers.
 #
-# ONE POOL PER FRAME IN FLIGHT, RESET WHOLE. A set names the buffers of one
+# POOLS PER FRAME IN FLIGHT, RESET WHOLE. A set names the buffers of one
 # dispatch or draw, and it cannot be rewritten while a frame in flight may still
-# bind it, so each frame allocates fresh sets from its own pool and the pool is
-# reset when the frame's fence proves them unused.
+# bind it, so each frame allocates fresh sets from its own pools, adding a pool
+# when the ones it has are full, and the pools are reset when the frame's fence
+# proves them unused.
+# A SET IS REUSED FOR THE SAME BUFFERS. Within a frame a set is written once and
+# only bound after, which Vulkan allows any number of times, and a buffer is not
+# destroyed while a frame in flight may bind it, so its handle names one buffer
+# for the whole frame. A list matching one already taken gets that set back.
 # ---
 # layout: the STORAGE_SET layout sets are allocated against
-# pools:  one pool per frame in flight
-# used:   sets taken from each pool this frame
-# ready:  whether the pools exist
+# alloc:  backs the frames' lists
+# frames: each frame in flight's pools and sets
+# ready:  whether the layout exists
 pub rec StorageSets {
     layout: vk.DescriptorSetLayout;
-    pools:  [2]vk.DescriptorPool;
-    used:   [2]usize;
+    alloc:  A.Allocator;
+    frames: [MAX_FRAMES_IN_FLIGHT]SetFrame;
     ready:  bool;
 }
 
-# Create the storage set layout and a pool per frame in flight.
+# one frame in flight's sets
+# ---
+# pools: its pools
+# taken: the sets it took this frame, and what each binds
+# first: the pool being taken from
+# room:  sets it has left
+pub rec SetFrame {
+    pools: Vector[vk.DescriptorPool];
+    taken: Vector[TakenSet];
+    first: usize;
+    room:  usize;
+}
+
+# a set a frame has written, and what it binds
+# ---
+# set:     the descriptor set
+# count:   buffers bound
+# buffers: their handles, at bindings 0 up to count
+# images:  how many volumes it binds texel by texel, and their views
+# sampled: how many it binds sampled, and their views
+pub rec TakenSet {
+    set:           vk.DescriptorSet;
+    count:         usize;
+    buffers:       [MAX_STORAGE_BINDINGS]vk.Buffer;
+    image_count:   usize;
+    images:        [MAX_IMAGE_BINDINGS]vk.ImageView;
+    sampled_count: usize;
+    sampled:       [MAX_SAMPLED_BINDINGS]vk.ImageView;
+}
+
+# the set this frame already wrote for exactly these bindings, if there is one
+fun taken_match(f: *SetFrame, b: *Bindings) opt[vk.DescriptorSet] {
+    val n: usize = vector.length[TakenSet](?f.taken);
+    var k: usize = 0;
+    for (k < n) {
+        val got: opt[*TakenSet] = vector.get[TakenSet](?f.taken, k);
+        k = k + 1;
+        if (sel got.none) { cnt; }
+        val t: *TakenSet = got.some;
+        if (t.count == b.count && t.image_count == b.image_count && t.sampled_count == b.sampled_count) {
+            var same: bool  = true;
+            var i:    usize = 0;
+            for (i < b.count && same) {
+                same = t.buffers[i] == b.buffers[i].buffer.handle;
+                i    = i + 1;
+            }
+            i = 0;
+            for (i < b.image_count && same) {
+                same = t.images[i] == b.images[i].view;
+                i    = i + 1;
+            }
+            i = 0;
+            for (i < b.sampled_count && same) {
+                same = t.sampled[i] == b.sampled[i].view;
+                i    = i + 1;
+            }
+            if (same) { ret opt[vk.DescriptorSet].some{t.set}; }
+        }
+    }
+    ret opt[vk.DescriptorSet].none{};
+}
+
+# Create the storage set layout; each frame's pools come as it needs them.
 pub fun storage_sets_init(ss: *StorageSets, v: *Vk) err[Error] {
     ss.ready  = false;
     ss.layout = nil;
-    var i: usize = 0;
-    for (i < MAX_FRAMES_IN_FLIGHT) {
-        ss.pools[i] = nil;
-        ss.used[i]  = 0;
-        i           = i + 1;
-    }
     val lr: err[Error] = storage_set_layout(v, ?ss.layout);
     if (sel lr.err) { ret lr; }
-
-    # sized by the device's count, which every set taken holds; a device that
-    # leaves none still allocates empty sets, from a pool with no sizes
-    var size: vk.DescriptorPoolSize;
-    size.type            = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    size.descriptorCount = (MAX_STORAGE_SETS * v.limits.max_dispatch_bindings)::u32;
-    var ci: vk.DescriptorPoolCreateInfo;
-    ci.sType         = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    ci.pNext         = nil;
-    ci.flags         = 0;
-    ci.maxSets       = MAX_STORAGE_SETS::u32;
-    ci.poolSizeCount = 1;
-    ci.pPoolSizes    = ?size;
-    if (size.descriptorCount == 0) {
-        ci.poolSizeCount = 0;
-        ci.pPoolSizes    = nil;
-    }
-    i = 0;
+    page.make(?ss.alloc);
+    var i: usize = 0;
     for (i < MAX_FRAMES_IN_FLIGHT) {
-        val rc: i32 = vk.vkCreateDescriptorPool(v.device, ?ci, nil, ?ss.pools[i]);
-        if (rc != vk.SUCCESS) {
-            ss.pools[i] = nil;
-            ss.ready    = true;
-            storage_sets_dnit(ss, v);
-            ret err[Error].err{vk_failed(VkCall.create_descriptor_pool{}, rc)};
-        }
-        i = i + 1;
+        ss.frames[i] = SetFrame{pools: vector.init[vk.DescriptorPool](?ss.alloc), taken: vector.init[TakenSet](?ss.alloc)};
+        i            = i + 1;
     }
     ss.ready = true;
     ret err[Error].ok{};
 }
 
-# Free every set a frame took, once its fence has been waited on.
-pub fun storage_sets_begin_frame(ss: *StorageSets, v: *Vk, frame: usize) {
-    if (!ss.ready || frame >= MAX_FRAMES_IN_FLIGHT) { ret; }
-    vk.vkResetDescriptorPool(v.device, ss.pools[frame], 0);
-    ss.used[frame] = 0;
+# a fresh pool for a frame, sized by the device's binding count, which every set taken holds; a device that leaves
+# none still allocates empty sets, from a pool with no sizes
+fun add_pool(ss: *StorageSets, v: *Vk, f: *SetFrame) bool {
+    var sizes: [3]vk.DescriptorPoolSize;
+    sizes[0].type            = vk.DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    sizes[0].descriptorCount = (SETS_PER_POOL * MAX_IMAGE_BINDINGS)::u32;
+    sizes[1].type            = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sizes[1].descriptorCount = (SETS_PER_POOL * MAX_SAMPLED_BINDINGS)::u32;
+    sizes[2].type            = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[2].descriptorCount = (SETS_PER_POOL * v.limits.max_dispatch_bindings)::u32;
+    var ci: vk.DescriptorPoolCreateInfo;
+    ci.sType         = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.pNext         = nil;
+    ci.flags         = 0;
+    ci.maxSets       = SETS_PER_POOL::u32;
+    ci.poolSizeCount = 3;
+    ci.pPoolSizes    = ?sizes[0];
+    # a device that leaves no storage buffers sizes only the volumes
+    if (sizes[2].descriptorCount == 0) { ci.poolSizeCount = 2; }
+    var pool: vk.DescriptorPool = nil;
+    if (vk.vkCreateDescriptorPool(v.device, ?ci, nil, ?pool) != vk.SUCCESS) { ret false; }
+    val put: res[usize, A.Error] = vector.push[vk.DescriptorPool](?f.pools, pool);
+    if (sel put.err) {
+        vk.vkDestroyDescriptorPool(v.device, pool, nil);
+        ret false;
+    }
+    f.room = SETS_PER_POOL;
+    ret true;
 }
 
-# Take a set for this frame naming buffers at bindings 0 up to count.
+# Free every set a frame took, once its fence has been waited on, keeping its pools.
+pub fun storage_sets_begin_frame(ss: *StorageSets, v: *Vk, frame: usize) {
+    if (!ss.ready || frame >= MAX_FRAMES_IN_FLIGHT) { ret; }
+    val f: *SetFrame = ?ss.frames[frame];
+    val n: usize     = vector.length[vk.DescriptorPool](?f.pools);
+    var i: usize     = 0;
+    for (i < n) {
+        val got: opt[*vk.DescriptorPool] = vector.get[vk.DescriptorPool](?f.pools, i);
+        if (sel got.some) { vk.vkResetDescriptorPool(v.device, @got.some, 0); }
+        i = i + 1;
+    }
+    vector.clear[TakenSet](?f.taken);
+    # the next take starts on the first pool
+    f.room = 0;
+    if (n > 0) { f.room = SETS_PER_POOL; }
+    f.first = 0;
+}
+
+# Take a set for this frame naming a call's bindings.
 #
-# None when the frame has taken MAX_STORAGE_SETS already, which the caller counts
-# as a dropped dispatch or draw. The list is assumed checked by
+# The set an earlier call this frame took for the same buffers, when there is
+# one. None only when the device has no memory for another pool, which the
+# caller counts as a dropped dispatch or draw. The list is assumed checked by
 # storage_bindings_valid.
-pub fun storage_sets_take(ss: *StorageSets, v: *Vk, frame: usize,
-    buffers: **StorageBuffer, count: usize) opt[vk.DescriptorSet] {
+pub fun storage_sets_take(ss: *StorageSets, v: *Vk, frame: usize, b: *Bindings) opt[vk.DescriptorSet] {
     if (!ss.ready || frame >= MAX_FRAMES_IN_FLIGHT) { ret opt[vk.DescriptorSet].none{}; }
-    if (ss.used[frame] >= MAX_STORAGE_SETS)         { ret opt[vk.DescriptorSet].none{}; }
+    val f:     *SetFrame             = ?ss.frames[frame];
+    val again: opt[vk.DescriptorSet] = taken_match(f, b);
+    if (sel again.some) { ret again; }
+    # the pool being taken from: the first not yet full, a new one when all are
+    if (f.room == 0) {
+        f.first = f.first + 1;
+        if (f.first >= vector.length[vk.DescriptorPool](?f.pools)) {
+            if (!add_pool(ss, v, f)) { ret opt[vk.DescriptorSet].none{}; }
+            f.first = vector.length[vk.DescriptorPool](?f.pools) - 1;
+        }
+        f.room = SETS_PER_POOL;
+    }
+    val pool: opt[*vk.DescriptorPool] = vector.get[vk.DescriptorPool](?f.pools, f.first);
+    if (sel pool.none) { ret opt[vk.DescriptorSet].none{}; }
 
     var set:    vk.DescriptorSet;
     var layout: vk.DescriptorSetLayout = ss.layout;
     var ai:     vk.DescriptorSetAllocateInfo;
     ai.sType              = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     ai.pNext              = nil;
-    ai.descriptorPool     = ss.pools[frame];
+    ai.descriptorPool     = @pool.some;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts        = ?layout;
-    if (vk.vkAllocateDescriptorSets(v.device, ?ai, ?set) != vk.SUCCESS) {
-        ret opt[vk.DescriptorSet].none{};
-    }
-    ss.used[frame] = ss.used[frame] + 1;
+    if (vk.vkAllocateDescriptorSets(v.device, ?ai, ?set) != vk.SUCCESS) { ret opt[vk.DescriptorSet].none{}; }
+    f.room = f.room - 1;
+    var record: TakenSet = TakenSet{set: set, count: b.count, image_count: b.image_count, sampled_count: b.sampled_count};
 
     var infos:  [MAX_STORAGE_BINDINGS]vk.DescriptorBufferInfo;
-    var writes: [MAX_STORAGE_BINDINGS]vk.WriteDescriptorSet;
+    var images: [MAX_IMAGE_BINDINGS + MAX_SAMPLED_BINDINGS]vk.DescriptorImageInfo;
+    var writes: [MAX_STORAGE_BINDINGS + MAX_IMAGE_BINDINGS + MAX_SAMPLED_BINDINGS]vk.WriteDescriptorSet;
+    val count:  usize = b.count;
     var i:      usize = 0;
     for (i < count) {
-        infos[i].buffer            = buffers[i].buffer.handle;
+        record.buffers[i]          = b.buffers[i].buffer.handle;
+        infos[i].buffer            = b.buffers[i].buffer.handle;
         infos[i].offset            = 0;
         infos[i].range             = vk.WHOLE_SIZE;
         writes[i].sType            = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -716,7 +899,43 @@ pub fun storage_sets_take(ss: *StorageSets, v: *Vk, frame: usize,
         writes[i].pTexelBufferView = nil;
         i                          = i + 1;
     }
-    if (count > 0) { vk.vkUpdateDescriptorSets(v.device, count::u32, ?writes[0], 0, nil); }
+    var w: usize = count;
+    var k: usize = 0;
+    for (k < b.image_count + b.sampled_count) {
+        var vol:     *Volume = nil;
+        var binding: usize   = 0;
+        var kind:    i32     = vk.DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        if (k < b.image_count) {
+            vol               = b.images[k];
+            binding           = IMAGE_BASE + k;
+            record.images[k]  = vol.view;
+            images[k].sampler = nil;
+        }
+        or {
+            val j: usize = k - b.image_count;
+            vol               = b.sampled[j];
+            binding           = SAMPLED_BASE + j;
+            kind              = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            record.sampled[j] = vol.view;
+            images[k].sampler = vol.sampler;
+        }
+        images[k].imageView        = vol.view;
+        images[k].imageLayout      = vk.IMAGE_LAYOUT_GENERAL;
+        writes[w].sType            = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[w].pNext            = nil;
+        writes[w].dstSet           = set;
+        writes[w].dstBinding       = binding::u32;
+        writes[w].dstArrayElement  = 0;
+        writes[w].descriptorCount  = 1;
+        writes[w].descriptorType   = kind;
+        writes[w].pImageInfo       = ?images[k];
+        writes[w].pBufferInfo      = nil;
+        writes[w].pTexelBufferView = nil;
+        w                          = w + 1;
+        k                          = k + 1;
+    }
+    if (w > 0) { vk.vkUpdateDescriptorSets(v.device, w::u32, ?writes[0], 0, nil); }
+    vector.push[TakenSet](?f.taken, record);
     ret opt[vk.DescriptorSet].some{set};
 }
 
@@ -725,9 +944,17 @@ pub fun storage_sets_dnit(ss: *StorageSets, v: *Vk) {
     if (!ss.ready) { ret; }
     var i: usize = 0;
     for (i < MAX_FRAMES_IN_FLIGHT) {
-        if (ss.pools[i] != nil) { vk.vkDestroyDescriptorPool(v.device, ss.pools[i], nil); }
-        ss.pools[i] = nil;
-        i           = i + 1;
+        val f: *SetFrame = ?ss.frames[i];
+        val n: usize     = vector.length[vk.DescriptorPool](?f.pools);
+        var k: usize     = 0;
+        for (k < n) {
+            val got: opt[*vk.DescriptorPool] = vector.get[vk.DescriptorPool](?f.pools, k);
+            if (sel got.some) { vk.vkDestroyDescriptorPool(v.device, @got.some, nil); }
+            k = k + 1;
+        }
+        vector.dnit[vk.DescriptorPool](?f.pools);
+        vector.dnit[TakenSet](?f.taken);
+        i = i + 1;
     }
     if (ss.layout != nil) { vk.vkDestroyDescriptorSetLayout(v.device, ss.layout, nil); }
     ss.layout = nil;
@@ -845,30 +1072,35 @@ test readback_ready__newest_completed_once {
     ret 0;
 }
 
-test batch_plan__staged_back_to_back_and_overlap_refused {
+test batch_plan__staged_back_to_back_and_runs_keep_order {
     var bytes:   [64]u8;
     var writes:  [3]BufferWrite;
     var regions: [3]vk.BufferCopy;
+    var sorted:  [3]vk.BufferCopy;
     writes[0] = BufferWrite{offset: 32, src: ?bytes[0], len: 8};
     writes[1] = BufferWrite{offset: 0, src: ?bytes[0], len: 16};
     writes[2] = BufferWrite{offset: 16, src: ?bytes[0], len: 16};
     val planned: res[usize, Error] = batch_plan(64, ?writes[0], 3, ?regions[0]);
     if (!sel planned.ok)  { ret 1; }
     if (planned.ok != 40) { ret 1; }
-    # sorted by destination, each carrying where its bytes were staged
-    if (regions[0].dstOffset != 0 || regions[0].srcOffset != 8 || regions[0].size != 16)   { ret 2; }
-    if (regions[1].dstOffset != 16 || regions[1].srcOffset != 24 || regions[1].size != 16) { ret 3; }
-    if (regions[2].dstOffset != 32 || regions[2].srcOffset != 0 || regions[2].size != 8)   { ret 4; }
+    # in the order given, each carrying where its bytes were staged
+    if (regions[0].dstOffset != 32 || regions[0].srcOffset != 0 || regions[0].size != 8)   { ret 2; }
+    if (regions[1].dstOffset != 0 || regions[1].srcOffset != 8 || regions[1].size != 16)   { ret 3; }
+    if (regions[2].dstOffset != 16 || regions[2].srcOffset != 24 || regions[2].size != 16) { ret 4; }
+    if (batch_run(?regions[0], 0, 3, ?sorted[0]) != 3)                                     { ret 5; }
 
-    writes[2].offset = 12;
+    # a write over an earlier one lands after it, in a run of its own
+    writes[2].offset = 36;
     val crossed: res[usize, Error] = batch_plan(64, ?writes[0], 3, ?regions[0]);
-    if (!(sel crossed.err && (sel crossed.err.buffer && sel crossed.err.buffer.overlap))) { ret 5; }
+    if (!sel crossed.ok)                               { ret 6; }
+    if (batch_run(?regions[0], 0, 3, ?sorted[0]) != 2) { ret 7; }
+    if (batch_run(?regions[0], 2, 3, ?sorted[0]) != 3) { ret 8; }
     writes[2].offset = 60;
     val past: res[usize, Error] = batch_plan(64, ?writes[0], 3, ?regions[0]);
-    if (!(sel past.err && (sel past.err.buffer && sel past.err.buffer.overrun))) { ret 6; }
+    if (!(sel past.err && (sel past.err.buffer && sel past.err.buffer.overrun))) { ret 9; }
     writes[2].offset = 16;
     writes[2].len    = 0;
     val empty: res[usize, Error] = batch_plan(64, ?writes[0], 3, ?regions[0]);
-    if (!sel empty.err) { ret 7; }
+    if (!sel empty.err) { ret 10; }
     ret 0;
 }

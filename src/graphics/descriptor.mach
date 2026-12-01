@@ -50,6 +50,8 @@ use boom.graphics.uniform.ScreenUniforms;
 use boom.graphics.uniform.SkinnedUniforms;
 use boom.graphics.uniform.TintUniforms;
 use boom.graphics.vk.Vk;
+use A: std.allocator;
+use std.allocator.page;
 use mem: std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -58,31 +60,11 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-use vk;
+use vk.lib.vk;
 
-# The most draws one frame may issue.
-#
-# A line of text is one draw per glyph, so this is sized for a screenful of
-# them rather than for a handful of materials.
 # Slots in one block. A block is a descriptor pool, its sets, and one uniform
 # ring per frame in flight.
 pub val SLOTS_PER_BLOCK: usize = 512;
-
-# Blocks a frame may grow to, which is the real ceiling: 8192 draws.
-pub val MAX_SLOT_BLOCKS: usize = 16;
-
-# Slots available before anything grows.
-#
-# CAPACITY IS A STARTING SIZE, NOT A CEILING. This was a hard 512 and a frame
-# that wanted more silently lost draws. That is not a hypothetical: a painter's
-# ordered layer sorted by depth interleaves textures by construction, so every
-# item is a texture change and every texture change is a flush and a slot. The
-# consumer's arena reached 1757 items in a frame and the ones past 512 simply
-# did not appear, with renderer_dropped as the only sign.
-#
-# A block cannot be resized once draws point into its ring, so growth adds a
-# block rather than enlarging one, the same shape the palette rings already use.
-pub val MAX_SLOTS: usize = 512;
 
 # Combined image samplers a draw binds, which is a Material's MAX_TEXTURES.
 #
@@ -163,16 +145,6 @@ pub val USER_BYTES: usize = 256;
 # crowd pays for the crowd, once.
 pub val PALETTES_PER_BLOCK: usize = 32;
 
-# How many palette blocks one frame may grow to.
-#
-# Sixteen blocks is 512 skinned draws in a frame, which is far past what any
-# game draws: a skinned mesh costs a palette upload and a draw of its own, so a
-# scene with hundreds is expensive long before it is short of palettes.
-pub val MAX_PALETTE_BLOCKS: usize = 16;
-
-# The most skinned draws one frame may issue.
-pub val MAX_PALETTES: usize = PALETTES_PER_BLOCK * MAX_PALETTE_BLOCKS;
-
 # Bytes reserved per palette slot.
 #
 # MAX_JOINTS 4x4 matrices, which is what src/bin/shaders/skinned_vert.mach declares
@@ -189,33 +161,67 @@ pub val PALETTE_BYTES: usize = 128 * 64;
 # One block's worth of sets and rings.
 pub rec SlotBlock {
     pool:   vk.DescriptorPool;
-    sets:   [1024]vk.DescriptorSet;
-    rings:  [2]Buffer;
-    mapped: [2]ptr;
+    sets:   [SLOTS_PER_BLOCK * MAX_FRAMES_IN_FLIGHT]vk.DescriptorSet;
+    rings:  [MAX_FRAMES_IN_FLIGHT]Buffer;
+    mapped: [MAX_FRAMES_IN_FLIGHT]ptr;
 }
 
 # The growing uniform and joint-palette descriptor storage.
+#
+# NEITHER LIST HAS A CEILING. A frame takes as many slots and palettes as it
+# draws, adding blocks while the device has memory for them; each list doubles
+# its room for block records as it fills. Moving a record is safe because it
+# holds only handles and mapped pointers, never memory a draw points into.
 # ---
+# alloc:  Backs the block lists.
 # blocks: Uniform descriptor blocks retained across frames.
 # bcount: Number of uniform blocks created.
+# bcap:   Blocks the list has room for.
 # used:   Uniform slots taken so far in the current frame.
 # layout: Descriptor layout reused when another uniform block is added.
 # pals:   Host-visible joint-palette buffers, per frame then block.
 # pmap:   Persistent host pointer for each palette block.
 # pcount: Number of palette blocks each frame has created.
+# pcap:   Palette blocks each frame's lists have room for.
 # pused:  Palette slots taken so far in the current frame, across its blocks.
 # ready:  Whether creation completed.
 pub rec Descriptors {
-    blocks: [16]SlotBlock;
+    alloc:  A.Allocator;
+    blocks: *SlotBlock;
     bcount: usize;
+    bcap:   usize;
     used:   usize;
     # Kept so a block can be added mid-frame without the caller carrying it.
     layout: vk.DescriptorSetLayout;
-    pals:   [2][16]Buffer;
-    pmap:   [2][16]ptr;
-    pcount: [2]usize;
+    pals:   [MAX_FRAMES_IN_FLIGHT]*Buffer;
+    pmap:   [MAX_FRAMES_IN_FLIGHT]*ptr;
+    pcount: [MAX_FRAMES_IN_FLIGHT]usize;
+    pcap:   [MAX_FRAMES_IN_FLIGHT]usize;
     pused:  usize;
     ready:  bool;
+}
+
+# room in a list for one more record, doubling it when full; false when there is no memory for it
+fun room[T](a: *A.Allocator, items: **T, count: usize, cap: *usize) bool {
+    if (count < @cap) { ret true; }
+    var more: usize = @cap * 2;
+    if (more == 0) { more = 1; }
+    val got: res[*T, A.Error] = A.zallocate[T](a, more);
+    if (sel got.err) { ret false; }
+    if (@items != nil) {
+        mem.copy[T](got.ok, @items, count);
+        A.deallocate[T](a, @items, @cap);
+    }
+    @items = got.ok;
+    @cap   = more;
+    ret true;
+}
+
+# give a list's memory back
+fun let_list[T](a: *A.Allocator, items: **T, cap: *usize) {
+    if (@items != nil) { A.deallocate[T](a, @items, @cap); }
+    @items = nil;
+    @cap   = 0;
 }
 
 # Which block a slot lives in, and where inside it.
@@ -268,8 +274,8 @@ fun slot_block_create(d: *Descriptors, v: *Vk, layout: vk.DescriptorSetLayout) e
     # Checked here rather than only in descriptors_init, because this now runs
     # mid-frame from descriptors_take and a caller with no device would reach
     # vkCreateDescriptorPool with a null handle.
-    if (v == nil || !v.ready)        { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
-    if (d.bcount >= MAX_SLOT_BLOCKS) { ret err[Error].err{Error.full{Capacity.descriptor_sets{}}}; }
+    if (v == nil || !v.ready)                                     { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
+    if (!room[SlotBlock](?d.alloc, ?d.blocks, d.bcount, ?d.bcap)) { ret err[Error].err{Error.full{Capacity.descriptor_sets{}}}; }
     val bi: usize      = d.bcount;
     var b:  *SlotBlock = ?d.blocks[bi];
     b.pool = nil;
@@ -372,6 +378,21 @@ fun slot_block_create(d: *Descriptors, v: *Vk, layout: vk.DescriptorSetLayout) e
     }
 
     d.bcount = d.bcount + 1;
+
+    # EVERY SET GETS A VALID PALETTE DESCRIPTOR WHEN ITS BLOCK IS MADE. Binding 3
+    # exists in every set because all pipelines share one layout, but only a
+    # skinned draw writes it. A set bound with binding 3 left uninitialized is
+    # undefined behaviour in Vulkan even when the shader never reads it, so every
+    # set points at palette slot 0 from the start, a block added mid-frame too.
+    var s: usize = bi * SLOTS_PER_BLOCK;
+    for (s < d.bcount * SLOTS_PER_BLOCK) {
+        var fr: usize = 0;
+        for (fr < MAX_FRAMES_IN_FLIGHT) {
+            descriptors_bind_palette(d, v, fr, s, 0);
+            fr = fr + 1;
+        }
+        s = s + 1;
+    }
     ret err[Error].ok{};
 }
 
@@ -403,46 +424,40 @@ fun slot_block_destroy(b: *SlotBlock, v: *Vk) {
 # Create the first block and the per-frame palette rings.
 pub fun descriptors_init(d: *Descriptors, v: *Vk, layout: vk.DescriptorSetLayout) err[Error] {
     d.bcount = 0;
+    d.bcap   = 0;
+    d.blocks = nil;
     d.used   = 0;
     d.pused  = 0;
     d.layout = layout;
     d.ready  = false;
+    page.make(?d.alloc);
 
     if (!v.ready) { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
-
-    val first: err[Error] = slot_block_create(d, v, layout);
-    if (sel first.err) { ret first; }
-
     var f: usize = 0;
     for (f < MAX_FRAMES_IN_FLIGHT) {
-        var b2: usize = 0;
-        for (b2 < MAX_PALETTE_BLOCKS) {
-            d.pmap[f][b2] = nil;
-            b2            = b2 + 1;
-        }
+        d.pals[f]   = nil;
+        d.pmap[f]   = nil;
         d.pcount[f] = 0;
-        val ring: err[Error] = palette_block_create(d, v, f);
-        if (sel ring.err) { ret ring; }
-        f = f + 1;
+        d.pcap[f]   = 0;
+        f           = f + 1;
     }
-
+    # ready from here so a failure part way is unwound by descriptors_dnit
     d.ready = true;
 
-    # EVERY SET GETS A VALID PALETTE DESCRIPTOR UP FRONT. Binding 3 exists in
-    # every set because all pipelines share one layout, but only a skinned draw
-    # writes it. A set bound to any pipeline with binding 3 left uninitialized
-    # is undefined behaviour in Vulkan even when the shader never reads it, and
-    # the validation layers report it as a use-after-free-shaped error far from
-    # the draw that caused it. Pointing all of them at palette slot 0 once
-    # removes the class entirely, at the cost of one pass over the sets at init.
-    var s: usize = 0;
-    for (s < MAX_SLOTS) {
-        var fr: usize = 0;
-        for (fr < MAX_FRAMES_IN_FLIGHT) {
-            descriptors_bind_palette(d, v, fr, s, 0);
-            fr = fr + 1;
+    # the palettes first, since every block's sets are pointed at one as it is made
+    f = 0;
+    for (f < MAX_FRAMES_IN_FLIGHT) {
+        val ring: err[Error] = palette_block_create(d, v, f);
+        if (sel ring.err) {
+            descriptors_dnit(d, v);
+            ret ring;
         }
-        s = s + 1;
+        f = f + 1;
+    }
+    val first: err[Error] = slot_block_create(d, v, layout);
+    if (sel first.err) {
+        descriptors_dnit(d, v);
+        ret first;
     }
 
     ret err[Error].ok{};
@@ -463,8 +478,8 @@ pub fun descriptors_begin_frame(d: *Descriptors) {
 # ring and hold its descriptor sets, so enlarging it would move the memory under
 # them. Adding one leaves every recorded draw alone.
 #
-# None only when the block ceiling is reached or the growth fails, which the
-# caller counts as a dropped draw. Growth happens inside a frame, which is the
+# None only when the growth fails for memory, which the caller counts as a
+# dropped draw. Growth happens inside a frame, which is the
 # only time it can: the frame that needs the slots is the frame that discovers
 # it needs them.
 pub fun descriptors_take(d: *Descriptors, v: *Vk) opt[usize] {
@@ -493,8 +508,13 @@ pub fun descriptors_blocks(d: *Descriptors) usize {
 # palette is a fixed 8 KB and a frame needing more of them needs them one
 # character at a time, so a block of 32 is already a coarse enough step.
 fun palette_block_create(d: *Descriptors, v: *Vk, frame: usize) err[Error] {
-    val n: usize = d.pcount[frame];
-    if (n >= MAX_PALETTE_BLOCKS) { ret err[Error].err{Error.full{Capacity.palettes{}}}; }
+    if (v == nil || !v.ready) { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
+    val n:   usize = d.pcount[frame];
+    var cap: usize = d.pcap[frame];
+    if (!room[Buffer](?d.alloc, ?d.pals[frame], n, ?cap)) { ret err[Error].err{Error.full{Capacity.palettes{}}}; }
+    cap = d.pcap[frame];
+    if (!room[ptr](?d.alloc, ?d.pmap[frame], n, ?cap)) { ret err[Error].err{Error.full{Capacity.palettes{}}}; }
+    d.pcap[frame] = cap;
 
     val pr: err[Error] = buffer_init(?d.pals[frame][n], v,
         (PALETTES_PER_BLOCK * PALETTE_BYTES)::u64,
@@ -514,11 +534,10 @@ fun palette_block_create(d: *Descriptors, v: *Vk, frame: usize) err[Error] {
 
 # Take the next free palette slot, growing the ring if this frame has run out.
 #
-# None when the ring is at its ceiling or cannot grow, which the caller counts
-# as a dropped draw.
+# None when the ring cannot grow for memory, which the caller counts as a
+# dropped draw.
 pub fun descriptors_take_palette(d: *Descriptors, v: *Vk, frame: usize) opt[usize] {
     if (!d.ready || frame >= MAX_FRAMES_IN_FLIGHT) { ret opt[usize].none{}; }
-    if (d.pused >= MAX_PALETTES)                   { ret opt[usize].none{}; }
 
     # Every frame's ring has to be able to hold this slot, not just the one
     # being recorded: the slot index is taken once and used again next frame
@@ -551,8 +570,8 @@ pub fun descriptors_palette_blocks(d: *Descriptors, frame: usize) usize {
 # for the same reason descriptors_write_slot does: the corrupted draw is one
 # that has not been recorded yet, so the damage appears nowhere near its cause.
 pub fun descriptors_write_palette(d: *Descriptors, frame: usize, slot: usize, src: *u8, len: usize) bool {
-    if (!d.ready || slot >= MAX_PALETTES || frame >= MAX_FRAMES_IN_FLIGHT) { ret false; }
-    if (len > PALETTE_BYTES)                                               { ret false; }
+    if (!d.ready || frame >= MAX_FRAMES_IN_FLIGHT) { ret false; }
+    if (len > PALETTE_BYTES)                       { ret false; }
     val b: usize = palette_block(slot);
     if (b >= d.pcount[frame] || d.pmap[frame][b] == nil) { ret false; }
     val base: *u8 = d.pmap[frame][b]:~*u8;
@@ -568,7 +587,6 @@ pub fun descriptors_write_palette(d: *Descriptors, frame: usize, slot: usize, sr
 pub fun descriptors_bind_palette(d: *Descriptors, v: *Vk, frame: usize, slot: usize,
     palette: usize) bool {
     if (!d.ready || slot >= d.bcount * SLOTS_PER_BLOCK || frame >= MAX_FRAMES_IN_FLIGHT) { ret false; }
-    if (palette >= MAX_PALETTES)                                                         { ret false; }
 
     val pb: usize = palette_block(palette);
     if (pb >= d.pcount[frame]) { ret false; }
@@ -815,7 +833,12 @@ pub fun descriptors_dnit(d: *Descriptors, v: *Vk) {
             pb = pb + 1;
         }
         d.pcount[f] = 0;
-        f           = f + 1;
+        var cap: usize = d.pcap[f];
+        let_list[Buffer](?d.alloc, ?d.pals[f], ?cap);
+        cap = d.pcap[f];
+        let_list[ptr](?d.alloc, ?d.pmap[f], ?cap);
+        d.pcap[f] = 0;
+        f         = f + 1;
     }
     var bi3: usize = 0;
     for (bi3 < d.bcount) {
@@ -823,6 +846,7 @@ pub fun descriptors_dnit(d: *Descriptors, v: *Vk) {
         d.blocks[bi3].pool = nil;
         bi3                = bi3 + 1;
     }
+    let_list[SlotBlock](?d.alloc, ?d.blocks, ?d.bcap);
     d.bcount = 0;
     d.used   = 0;
     d.pused  = 0;
@@ -845,7 +869,7 @@ test set_index__distinct_per_slot_and_frame {
     }
 
     var s: usize = 0;
-    for (s < MAX_SLOTS) {
+    for (s < SLOTS_PER_BLOCK) {
         var f: usize = 0;
         for (f < MAX_FRAMES_IN_FLIGHT) {
             val n: usize = set_index(s, f);
@@ -857,7 +881,7 @@ test set_index__distinct_per_slot_and_frame {
         s = s + 1;
     }
     i = 0;
-    for (i < MAX_SLOTS * MAX_FRAMES_IN_FLIGHT) {
+    for (i < SLOTS_PER_BLOCK * MAX_FRAMES_IN_FLIGHT) {
         if (!seen[i]) { ret 3; }
         i = i + 1;
     }
@@ -885,9 +909,9 @@ test slot_layout__blocks_fit_and_align {
 }
 
 test take__exhausts_without_wrapping {
-    # No device, so no block can be created: this is the ceiling case, where
-    # growth is unavailable and exhaustion must still be reportable. Wrapping to
-    # 0 would silently give a later draw the same uniform range as the first.
+    # No device, so no block can be created: growth failing is the one way to
+    # run out, and it must still be reportable. Wrapping to 0 would silently give
+    # a later draw the same uniform range as the first.
     var d: Descriptors;
     var v: Vk;
     v.ready  = false;
@@ -905,6 +929,30 @@ test take__exhausts_without_wrapping {
 
     descriptors_begin_frame(?d);
     if (!took(descriptors_take(?d, ?v), 0)) { ret 3; }
+    ret 0;
+}
+
+test room__doubles_and_keeps_what_it_holds {
+    # a list that loses a record when it grows hands a draw another block's ring
+    var a:     A.Allocator;
+    var items: *usize = nil;
+    var cap:   usize  = 0;
+    page.make(?a);
+    var n: usize = 0;
+    for (n < 40) {
+        if (!room[usize](?a, ?items, n, ?cap)) { ret 1; }
+        if (cap <= n)                          { ret 2; }
+        items[n] = n * 7;
+        n        = n + 1;
+    }
+    if (cap != 64) { ret 3; }
+    n = 0;
+    for (n < 40) {
+        if (items[n] != n * 7) { ret 4; }
+        n = n + 1;
+    }
+    let_list[usize](?a, ?items, ?cap);
+    if (items != nil || cap != 0) { ret 5; }
     ret 0;
 }
 
@@ -929,7 +977,7 @@ test slot__block_and_offset {
     if (slot_offset(SLOTS_PER_BLOCK - 1) + SLOT_BYTES::u64
         != (SLOTS_PER_BLOCK * SLOT_BYTES)::u64) { ret 9; }
     var i: usize = 0;
-    for (i < MAX_SLOTS) {
+    for (i < SLOTS_PER_BLOCK * 3) {
         if ((slot_offset(i) % 256) != 0) { ret 10; }
         i = i + 1;
     }
@@ -1007,33 +1055,35 @@ test palette__block_and_offset {
     if (palette_offset(PALETTES_PER_BLOCK) != 0)    { ret 7; }
 
     var i: usize = 0;
-    for (i < MAX_PALETTES) {
+    for (i < PALETTES_PER_BLOCK * 3) {
         if (palette_offset(i) + PALETTE_BYTES::u64 > (PALETTES_PER_BLOCK * PALETTE_BYTES)::u64) { ret 8; }
-        if (palette_block(i) >= MAX_PALETTE_BLOCKS)                                             { ret 9; }
+        if (palette_block(i) != i / PALETTES_PER_BLOCK)                                         { ret 9; }
         i = i + 1;
     }
     ret 0;
 }
 
-test take_palette__exhausts_and_resets {
+test take_palette__runs_out_only_when_growth_fails {
     var d: Descriptors;
     var v: Vk;
+    v.ready = false;
     d.ready = true;
     d.pused = 0;
-    # Pretend every block already exists, so the ring never reaches for the
-    # device. What is under test is the accounting, not buffer creation.
+    # Pretend two blocks already exist, so the ring reaches for the device only
+    # past them, where growth without one fails. What is under test is the
+    # accounting, not buffer creation.
     var f: usize = 0;
     for (f < MAX_FRAMES_IN_FLIGHT) {
-        d.pcount[f] = MAX_PALETTE_BLOCKS;
+        d.pcount[f] = 2;
         f           = f + 1;
     }
 
     var i: usize = 0;
-    for (i < MAX_PALETTES) {
+    for (i < PALETTES_PER_BLOCK * 2) {
         if (!took(descriptors_take_palette(?d, ?v, 0), i)) { ret 1; }
         i = i + 1;
     }
-    # Full, and reported as full rather than wrapping onto a live palette.
+    # out of room, and reported rather than wrapping onto a live palette
     val full: opt[usize] = descriptors_take_palette(?d, ?v, 0);
     if (!sel full.none) { ret 2; }
     descriptors_begin_frame(?d);

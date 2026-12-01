@@ -67,7 +67,7 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-use vk;
+use vk.lib.vk;
 
 # The binding number the frame's storage buffer occupies.
 #
@@ -87,34 +87,13 @@ pub val FRAME_STORAGE_BINDING: u32 = 8;
 # frames in flight for the room it did not use.
 pub val STORAGE_BYTES: usize = 65536;
 
-# The largest a frame's buffer may grow to.
-#
-# NOT A BUDGET, AND NOT THE KIND OF CAP THE PALETTE RING ARGUES AGAINST. That
-# cap rationed a resource a game legitimately wanted more of and dropped the
-# work that asked. This one is a device limit rather than a policy: 128 MiB is
-# the smallest maxStorageBufferRange any Vulkan implementation may report, and
-# the whole buffer is what the descriptor's range names, so a capacity past it
-# is a descriptor a conforming device is entitled to reject. Growing past it
-# would work on the machine it was written on and fail on someone else's, which
-# is the failure UNIFORM_ALIGN exists to avoid on the other side of the set.
-#
-# It is also 8.4 million vec4s in a single frame, which is not a light list, a
-# decal list or a tile field but a mistake in the arithmetic that produced the
-# length. A game that genuinely needs more needs the device's own limit, which
-# renderer_limits reports, and the payload split, which is a different
-# design and not one to guess at.
-#
-# A request past it is refused and counted rather than clamped, because a
-# clamped one would hand back a buffer that silently holds part of the payload.
-pub val STORAGE_MAX_BYTES: usize = 134217728;
-
 # How many buffers one frame may allocate over its life.
 #
-# The schedule doubles, so this bounds the total growth rather than the count of
-# writes: 64 KiB reaches the ceiling above in eleven doublings, so twelve is
-# every buffer a frame can ever hold and sixteen leaves the array room if either
-# size moves. It exists so the array has a size, not as a limit anything meets.
-pub val MAX_STORAGE_BUFFERS: usize = 16;
+# The schedule doubles from STORAGE_BYTES up to the device's
+# maxStorageBufferRange, a 32-bit count of bytes, so sixteen doublings and the
+# last step clamped to the range are every buffer a frame can hold. It exists so
+# the array has a size, not as a limit anything meets.
+pub val MAX_STORAGE_BUFFERS: usize = 18;
 
 # One host-visible span a frame's payload lives in.
 # ---
@@ -143,9 +122,9 @@ pub rec StorageBuffer {
 #          shutdown still sees them
 # ready:   whether creation completed
 pub rec FrameStorage {
-    bufs:    [2][16]StorageBuffer;
-    count:   [2]usize;
-    used:    [2]usize;
+    bufs:    [MAX_FRAMES_IN_FLIGHT][MAX_STORAGE_BUFFERS]StorageBuffer;
+    count:   [MAX_FRAMES_IN_FLIGHT]usize;
+    used:    [MAX_FRAMES_IN_FLIGHT]usize;
     refused: usize;
     ready:   bool;
 }
@@ -160,13 +139,17 @@ pub rec FrameStorage {
 #
 # Pure, so the schedule can be checked without a device. This is the arithmetic
 # that decides whether a payload fits, and a mistake here is a buffer one byte
-# short of what the shader reads. None when the need is past the ceiling.
-pub fun storage_size_for(current: usize, need: usize) opt[usize] {
-    if (need > STORAGE_MAX_BYTES) { ret opt[usize].none{}; }
+# short of what the shader reads. None when the need is past most, the device's
+# maxStorageBufferRange: the whole buffer is what the descriptor names, and a
+# request past it is refused and counted rather than clamped to a buffer that
+# silently holds part of the payload.
+pub fun storage_size_for(current: usize, need: usize, most: usize) opt[usize] {
+    if (need > most) { ret opt[usize].none{}; }
 
     var size: usize = STORAGE_BYTES;
     if (current > size) { size = current; }
     for (size < need) { size = size * 2; }
+    if (size > most) { size = most; }
     ret opt[usize].some{size};
 }
 
@@ -216,7 +199,7 @@ fun storage_grow(s: *FrameStorage, v: *Vk, frame: usize, need: usize) err[Error]
     var have: usize = 0;
     if (n > 0) { have = s.bufs[frame][n - 1].size; }
 
-    val sized: opt[usize] = storage_size_for(have, need);
+    val sized: opt[usize] = storage_size_for(have, need, v.limits.max_storage_buffer_range);
     if (sel sized.none) { ret err[Error].err{Error.full{Capacity.storage{}}}; }
     val size: usize = sized.some;
 
@@ -437,32 +420,30 @@ fun refused(r: err[Error]) bool {
 
 test size_for__doubles_within_ceiling {
     # a fixed step would allocate a buffer per frame for a payload creeping up by one
-    if (!sized(storage_size_for(0, 0), STORAGE_BYTES)) { ret 1; }
-    if (!sized(storage_size_for(STORAGE_BYTES, STORAGE_BYTES + 1),
-        STORAGE_BYTES * 2)) { ret 2; }
-    if (!sized(storage_size_for(STORAGE_BYTES, STORAGE_BYTES * 4 + 1),
-        STORAGE_BYTES * 8)) { ret 3; }
+    val most: usize = STORAGE_BYTES * 64;
+    if (!sized(storage_size_for(0, 0, most), STORAGE_BYTES))                                     { ret 1; }
+    if (!sized(storage_size_for(STORAGE_BYTES, STORAGE_BYTES + 1, most), STORAGE_BYTES * 2))     { ret 2; }
+    if (!sized(storage_size_for(STORAGE_BYTES, STORAGE_BYTES * 4 + 1, most), STORAGE_BYTES * 8)) { ret 3; }
     # never smaller than what the frame already has
-    if (!sized(storage_size_for(STORAGE_BYTES * 8, 16), STORAGE_BYTES * 8)) { ret 4; }
-    # past the ceiling is refused rather than clamped to a partial payload
-    val past: opt[usize] = storage_size_for(0, STORAGE_MAX_BYTES + 1);
-    if (!sel past.none)                                                    { ret 5; }
-    if (!sized(storage_size_for(0, STORAGE_MAX_BYTES), STORAGE_MAX_BYTES)) { ret 6; }
+    if (!sized(storage_size_for(STORAGE_BYTES * 8, 16, most), STORAGE_BYTES * 8)) { ret 4; }
+    # past the device's range is refused rather than clamped to a partial payload
+    val past: opt[usize] = storage_size_for(0, most + 1, most);
+    if (!sel past.none) { ret 5; }
+    # a range that is no doubling of the base is reached exactly
+    if (!sized(storage_size_for(0, most - 4, most - 4), most - 4)) { ret 6; }
     ret 0;
 }
 
-test size_for__ceiling_reached_by_doubling {
-    # the base must double exactly onto the ceiling, in no more steps than a
-    # frame can retain buffers, and stay a multiple of the largest offset alignment
+test size_for__largest_range_fits_the_chain {
+    # a 32-bit range is reached in no more steps than a frame can retain buffers
     var size:  usize = STORAGE_BYTES;
     var steps: usize = 1;
-    for (size < STORAGE_MAX_BYTES) {
+    for (size < 0xFFFFFFFF) {
         size  = size * 2;
         steps = steps + 1;
     }
-    if (size != STORAGE_MAX_BYTES)   { ret 1; }
-    if (steps > MAX_STORAGE_BUFFERS) { ret 2; }
-    if ((STORAGE_BYTES % 256) != 0)  { ret 3; }
+    if (steps > MAX_STORAGE_BUFFERS) { ret 1; }
+    if ((STORAGE_BYTES % 256) != 0)  { ret 2; }
     ret 0;
 }
 
