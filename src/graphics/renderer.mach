@@ -88,6 +88,7 @@ use boom.graphics.compute.Readback;
 use boom.graphics.compute.StorageBuffer;
 use boom.graphics.compute.StorageSets;
 use boom.graphics.compute.batch_plan;
+use boom.graphics.compute.batch_run;
 use boom.graphics.compute.readback_ready;
 use boom.graphics.compute.storage_barrier;
 use boom.graphics.compute.storage_bindings_valid;
@@ -111,7 +112,6 @@ use boom.graphics.descriptor.descriptors_bind_palette;
 use boom.graphics.descriptor.descriptors_bind_slot;
 use boom.graphics.descriptor.descriptors_dnit;
 use boom.graphics.descriptor.descriptors_init;
-use boom.graphics.descriptor.descriptors_left;
 use boom.graphics.descriptor.descriptors_take;
 use boom.graphics.descriptor.descriptors_take_palette;
 use boom.graphics.descriptor.descriptors_write_palette;
@@ -127,6 +127,7 @@ use boom.graphics.error.MeshError;
 use boom.graphics.error.RendererError;
 use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
+use boom.graphics.error.TargetError;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.frame.FrameBegin;
@@ -144,7 +145,9 @@ use boom.graphics.frame.frame_resume_pass;
 use boom.graphics.frame.frame_suspend_pass;
 use boom.graphics.frame.window_step;
 use boom.graphics.image.ColorSpace;
+use boom.graphics.image.TransitionMasks;
 use boom.graphics.image.image_bytes;
+use boom.graphics.image.record_barrier;
 use boom.graphics.image.sampler_dnit;
 use boom.graphics.image.sampler_init;
 use boom.graphics.limits.Limits;
@@ -219,6 +222,7 @@ use boom.graphics.swapchain.swapchain_init;
 use boom.graphics.swapchain.swapchain_rebuild;
 use boom.graphics.target.RenderTarget;
 use boom.graphics.target.render_target_count;
+use boom.graphics.target.render_target_raw_bytes_at;
 use boom.graphics.texture.Texture;
 use boom.graphics.texture.texture_owned;
 use boom.graphics.texture.texture_release_owned;
@@ -1304,8 +1308,8 @@ pub fun renderer_begin_frame(r: *Renderer) res[bool, Error] {
 
     r.frame_index = r.frame.current;
     # The frame's fence has been waited on, so every slot this frame owns is
-    # free again. Without this the ring runs out after MAX_SLOTS total draws
-    # rather than MAX_SLOTS per frame.
+    # free again. Without this the ring grows by every draw ever made rather
+    # than by the most one frame makes.
     descriptors_begin_frame(?r.desc);
     # Same reasoning as the descriptor ring, and the same fence proves it: the
     # GPU is done with everything this frame's command buffer read last time, so
@@ -1379,10 +1383,10 @@ pub fun renderer_wait_idle(r: *Renderer) {
 # presented image belongs to the presentation engine and cannot be read, which
 # is why the read is of the frame in hand rather than of the last one shown.
 #
-# The pixels are renderer_window_bytes long in the swapchain's packed format,
-# and renderer_window_bgra says whether they come blue first. Unlike a render
-# target the window is not sRGB-decoded on the way out: the bytes are what the
-# display receives.
+# The pixels are renderer_window_bytes long, RGBA at eight bits a channel with
+# alpha opaque, whatever the swapchain packs them as. Unlike a render target the
+# window is not sRGB-decoded on the way out: the values are what the display
+# receives.
 #
 # Waiting for the copy costs the frame its overlap with the next, so this is
 # for tooling and tests, not for something a game does every frame. A surface
@@ -1412,17 +1416,6 @@ pub fun renderer_window_readable(r: *Renderer) bool {
 pub fun renderer_window_bytes(r: *Renderer) usize {
     if (!r.swap.ready) { ret 0; }
     ret image_bytes(r.swap.width, r.swap.height);
-}
-
-# whether the window's pixels come back blue-green-red-alpha rather than RGBA
-#
-# The order follows the surface format, which is the surface's choice and not
-# boom's. Exposed rather than assumed, because a caller that guesses gets a
-# picture with red and blue swapped and no diagnostic.
-pub fun renderer_window_bgra(r: *Renderer) bool {
-    if (!r.swap.ready) { ret false; }
-    ret r.swap.format == vk.FORMAT_B8G8R8A8_SRGB
-        || r.swap.format == vk.FORMAT_B8G8R8A8_UNORM;
 }
 
 # release a mesh once every frame that may draw it has finished
@@ -1490,22 +1483,6 @@ pub fun renderer_refused(r: *Renderer) usize {
 # sheets in the submission order.
 pub fun renderer_draws(r: *Renderer) usize {
     ret r.draws;
-}
-
-# Draws the open frame may still issue before the renderer drops them.
-#
-# Every draw takes one of the frame's uniform slots, in every pass: a mesh, a
-# pulled draw, a flush of 2D geometry and so every blit panel. The slots grow on
-# demand up to a fixed ceiling, so a scene that spends them all leaves none for
-# the overlay drawn after it, and the panel is what vanishes. A game issuing
-# draws by the thousand checks this as it goes and keeps back what its later
-# passes need. An upper bound: growing a block can still fail for memory.
-# ---
-# r:   the renderer
-# ret: draws left this frame, zero before the renderer is up
-pub fun renderer_draws_left(r: *Renderer) usize {
-    if (!r.ready_desc) { ret 0; }
-    ret descriptors_left(?r.desc);
 }
 
 # Storage barriers recorded in the most recent frame.
@@ -1696,7 +1673,6 @@ test renderer__window_readback_follows_swapchain {
     r.swap.ready = false;
     if (renderer_window_bytes(?r) != 0) { ret 1; }
     if (renderer_window_readable(?r))   { ret 2; }
-    if (renderer_window_bgra(?r))       { ret 3; }
     r.swap.ready    = true;
     r.swap.width    = 320;
     r.swap.height   = 200;
@@ -1704,9 +1680,6 @@ test renderer__window_readback_follows_swapchain {
     r.swap.format   = vk.FORMAT_B8G8R8A8_SRGB;
     if (renderer_window_bytes(?r) != 320 * 200 * 4) { ret 4; }
     if (!renderer_window_readable(?r))              { ret 5; }
-    if (!renderer_window_bgra(?r))                  { ret 6; }
-    r.swap.format = vk.FORMAT_R8G8B8A8_SRGB;
-    if (renderer_window_bgra(?r)) { ret 7; }
     ret 0;
 }
 
@@ -3597,8 +3570,7 @@ pub fun pass_draw_list(p: *Pass, l: *List2D, start: usize, count: usize, texture
 # how many draws this frame's vertex arena refused for want of room
 #
 # Separate from renderer_dropped, which counts uniform slots: they run out for
-# different reasons and the fix is different. A game raising STREAM_BYTES when
-# it should be raising MAX_SLOTS has read the wrong number.
+# different reasons and the fix is different.
 pub fun renderer_stream_dropped(r: *Renderer) usize {
     ret stream_dropped(?r.stream);
 }
@@ -4258,6 +4230,39 @@ pub fun renderer_storage_buffer(r: *Renderer, size: usize) res[StorageBuffer, Er
     ret made;
 }
 
+# Copy the first len bytes of one storage buffer into another as part of the frame.
+#
+# Recorded in order with the frame's other work, behind a barrier on each side,
+# so what was written to src before is what lands, and what reads dst after sees
+# it. For growing a buffer: make the larger one, copy, delete the old.
+# ---
+# r:   the renderer, with a frame open and no pass open
+# src: the buffer copied from
+# dst: the buffer copied into
+# len: bytes, at most either buffer's size
+pub fun renderer_buffer_copy(r: *Renderer, src: *StorageBuffer, dst: *StorageBuffer, len: usize) err[Error] {
+    val open: err[Error] = between_passes(r);
+    if (sel open.err) { ret open; }
+    if (src == nil || dst == nil || !src.ready || !dst.ready || len == 0) {
+        ret err[Error].err{Error.buffer{BufferError.empty{}}};
+    }
+    val from: err[Error] = storage_words(src.buffer.size::usize, 0, len);
+    if (sel from.err) { ret from; }
+    val into: err[Error] = storage_words(dst.buffer.size::usize, 0, len);
+    if (sel into.err) { ret into; }
+    var region: vk.BufferCopy;
+    region.srcOffset = 0;
+    region.dstOffset = 0;
+    region.size      = len::u64;
+    val cmd:    vk.CommandBuffer = frame_command(r);
+    val resume: bool             = outside_begin(r);
+    barrier(r, cmd, 0, 0);
+    vk.vkCmdCopyBuffer(cmd, src.buffer.handle, dst.buffer.handle, 1, ?region);
+    barrier(r, cmd, 0, 0);
+    outside_end(r, resume);
+    ret err[Error].ok{};
+}
+
 # The most bytes one vkCmdUpdateBuffer carries.
 val UPDATE_CHUNK: usize = 65536;
 
@@ -4308,16 +4313,18 @@ pub fun renderer_buffer_update(r: *Renderer, b: *StorageBuffer, offset: usize, s
 # frame writing a thousand regions that way records two thousand barriers.
 #
 # The bytes are copied into the frame's staging memory as this returns, so the
-# sources may be reused at once, and one copy carries every region. For a frame's
-# bulk writes, a world's changed chunks; a single small write is
-# renderer_buffer_update, whose bytes ride in the command buffer.
+# sources may be reused at once, and one copy carries the regions. The writes land
+# in the order given: where one covers bytes an earlier one did, it lands after
+# it, in a copy of its own. For a frame's bulk writes, a world's changed chunks; a
+# single small write is renderer_buffer_update, whose bytes ride in the command
+# buffer.
 #
-# Refused whole, with nothing recorded, when any write is refused or two writes
-# cover the same bytes. No writes is nothing to record and not refused.
+# Refused whole, with nothing recorded, when any write is refused. No writes is
+# nothing to record and not refused.
 # ---
 # r:      the renderer, with a frame open and no pass open
 # b:      the buffer
-# writes: the regions and their bytes, in any order
+# writes: the regions and their bytes, in the order they land
 # count:  how many
 pub fun renderer_buffer_update_batch(r: *Renderer, b: *StorageBuffer, writes: *BufferWrite,
     count: usize) err[Error] {
@@ -4327,7 +4334,8 @@ pub fun renderer_buffer_update_batch(r: *Renderer, b: *StorageBuffer, writes: *B
     if (count == 0)           { ret err[Error].ok{}; }
     if (writes == nil)        { ret err[Error].err{Error.buffer{BufferError.empty{}}}; }
 
-    val scratch: res[*vk.BufferCopy, allo.Error] = staging_regions(?r.staging, count);
+    # the regions, then room to sort a copy of them
+    val scratch: res[*vk.BufferCopy, allo.Error] = staging_regions(?r.staging, count * 2);
     if (sel scratch.err) { ret err[Error].err{Error.alloc{scratch.err}}; }
     val regions: *vk.BufferCopy    = scratch.ok;
     val planned: res[usize, Error] = batch_plan(b.buffer.size::usize, writes, count, regions);
@@ -4350,8 +4358,14 @@ pub fun renderer_buffer_update_batch(r: *Renderer, b: *StorageBuffer, writes: *B
     val cmd:    vk.CommandBuffer = frame_command(r);
     val resume: bool             = outside_begin(r);
     barrier(r, cmd, 0, 0);
-    vk.vkCmdCopyBuffer(cmd, staging_buffer(?r.staging, r.frame_index), b.buffer.handle, count::u32, regions);
-    barrier(r, cmd, 0, 0);
+    # the writes land in the order given: a copy for each run of writes that cover no bytes in common
+    var from: usize = 0;
+    for (from < count) {
+        val to: usize = batch_run(regions, from, count, ?regions[count]);
+        vk.vkCmdCopyBuffer(cmd, staging_buffer(?r.staging, r.frame_index), b.buffer.handle, (to - from)::u32, ?regions[from]);
+        barrier(r, cmd, 0, 0);
+        from = to;
+    }
     outside_end(r, resume);
     ret err[Error].ok{};
 }
@@ -4383,6 +4397,70 @@ pub fun renderer_readback(r: *Renderer, rb: *Readback, b: *StorageBuffer, offset
     region.dstOffset = 0;
     region.size      = rb.len::u64;
     vk.vkCmdCopyBuffer(cmd, b.buffer.handle, rb.slots[slot].handle, 1, ?region);
+    # the host reads it once the fence says the frame is done
+    barrier(r, cmd, vk.PIPELINE_STAGE_HOST_BIT, vk.ACCESS_HOST_READ_BIT);
+    outside_end(r, resume);
+    rb.serial[slot] = r.vk.retire.latest;
+    ret err[Error].ok{};
+}
+
+# Copy one attachment of an offscreen target into a readback, in its native texel format.
+#
+# Nothing waits, as with renderer_readback: the copy runs with the frame after
+# every pass recorded before it, including the one that drew the target, and
+# renderer_readback_take hands it back once that frame has finished. The target
+# is left in the layout its texture claims, so it can still be sampled after.
+# The readback must hold render_target_raw_bytes_at bytes.
+# ---
+# r:   the renderer, with a frame open and no pass open
+# rb:  the readback
+# t:   the target
+# i:   the attachment, below the target's count
+# ret: ok, or why nothing was recorded
+pub fun renderer_readback_target(r: *Renderer, rb: *Readback, t: *RenderTarget, i: usize) err[Error] {
+    val open: err[Error] = between_passes(r);
+    if (sel open.err) { ret open; }
+    if (rb == nil || !rb.ready || t == nil || !t.ready || i >= t.color_count) {
+        ret err[Error].err{Error.buffer{BufferError.empty{}}};
+    }
+    val raw: opt[usize] = render_target_raw_bytes_at(t, i);
+    if (sel raw.none)      { ret err[Error].err{Error.target{TargetError.readback_format{}}}; }
+    if (raw.some > rb.len) { ret err[Error].err{Error.buffer{BufferError.empty{}}}; }
+
+    val image:  vk.Image         = t.colors[i].image.handle;
+    val slot:   usize            = r.frame_index;
+    val cmd:    vk.CommandBuffer = frame_command(r);
+    val resume: bool             = outside_begin(r);
+    # the pass that drew it and anything that sampled it finish before the copy reads
+    record_barrier(cmd, image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        TransitionMasks{
+        src_stage:  vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        dst_stage:  vk.PIPELINE_STAGE_TRANSFER_BIT,
+        src_access: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT,
+        dst_access: vk.ACCESS_TRANSFER_READ_BIT,
+    });
+    var region: vk.BufferImageCopy;
+    region.bufferOffset                    = 0;
+    region.bufferRowLength                 = 0;
+    region.bufferImageHeight               = 0;
+    region.imageSubresource.aspectMask     = vk.IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.mipLevel       = 0;
+    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.layerCount     = 1;
+    region.imageOffset.x                   = 0;
+    region.imageOffset.y                   = 0;
+    region.imageOffset.z                   = 0;
+    region.imageExtent.width               = t.width::u32;
+    region.imageExtent.height              = t.height::u32;
+    region.imageExtent.depth               = 1;
+    vk.vkCmdCopyImageToBuffer(cmd, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.slots[slot].handle, 1, ?region);
+    record_barrier(cmd, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        TransitionMasks{
+        src_stage:  vk.PIPELINE_STAGE_TRANSFER_BIT,
+        dst_stage:  vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        src_access: vk.ACCESS_TRANSFER_READ_BIT,
+        dst_access: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    });
     # the host reads it once the fence says the frame is done
     barrier(r, cmd, vk.PIPELINE_STAGE_HOST_BIT, vk.ACCESS_HOST_READ_BIT);
     outside_end(r, resume);

@@ -226,7 +226,7 @@ pub rec FrameLoop {
     depths:       [8]DepthAttachment;
     fb_count:     u32;
     finished:     [8]vk.Semaphore;
-    frames:       [2]Frame;
+    frames:       [MAX_FRAMES_IN_FLIGHT]Frame;
     current:      usize;
     image_index:  u32;
     window:       WindowPass;
@@ -635,7 +635,7 @@ pub fun frame_end(f: *FrameLoop, v: *Vk, s: *Swapchain) res[bool, Error] {
     # fence is what says the bytes have landed. Waiting here costs the overlap
     # of one frame, which is the price of a readback and only paid when armed.
     if (capturing) {
-        val cr: err[Error] = capture_fulfil(f, v, ?staging, i, image_bytes(s.width, s.height));
+        val cr: err[Error] = capture_fulfil(f, v, ?staging, i, s.width::usize * s.height::usize, s.format);
         if (sel cr.err) { ret res[bool, Error].err{cr.err}; }
     }
 
@@ -655,8 +655,11 @@ fun frame_retired(f: *FrameLoop, v: *Vk, i: usize) {
     retire_collect(?v.retire, v.device);
 }
 
-# Wait for an armed capture's frame to retire and copy its bytes out.
-fun capture_fulfil(f: *FrameLoop, v: *Vk, staging: *Buffer, i: usize, size: usize) err[Error] {
+# Wait for an armed capture's frame to retire and copy its pixels out as RGBA, eight bits a channel, alpha opaque.
+# ---
+# pixels: how many
+# format: the swapchain's, which the bytes are packed in
+fun capture_fulfil(f: *FrameLoop, v: *Vk, staging: *Buffer, i: usize, pixels: usize, format: i32) err[Error] {
     val waited: i32 = vk.vkWaitForFences(v.device, 1, ?f.frames[i].in_flight, vk.TRUE, FENCE_TIMEOUT);
     if (waited != vk.SUCCESS) {
         capture_drop(f, v, staging, true);
@@ -669,12 +672,29 @@ fun capture_fulfil(f: *FrameLoop, v: *Vk, staging: *Buffer, i: usize, size: usiz
         ret err[Error].err{mapped.err};
     }
     if (sel f.capture.some) {
-        val src: *u8   = mapped.ok:~*u8;
+        val src: *u32  = mapped.ok:~*u32;
         val out: *u8   = f.capture.some.out;
         var k:   usize = 0;
-        for (k < size) {
-            out[k] = src[k];
-            k      = k + 1;
+        for (k < pixels) {
+            val w: u32 = src[k];
+            var c: [3]u32;
+            if (format == vk.FORMAT_A2B10G10R10_UNORM_PACK32 || format == vk.FORMAT_A2R10G10B10_UNORM_PACK32) {
+                # ten bits each, rounded to eight, red lowest or blue lowest
+                c = [3]u32{w & 1023, (w >> 10) & 1023, (w >> 20) & 1023};
+                c = [3]u32{(c[0] * 255 + 511) / 1023, (c[1] * 255 + 511) / 1023, (c[2] * 255 + 511) / 1023};
+                if (format == vk.FORMAT_A2R10G10B10_UNORM_PACK32) { c = [3]u32{c[2], c[1], c[0]}; }
+            }
+            or (format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM) {
+                c = [3]u32{(w >> 16) & 255, (w >> 8) & 255, w & 255};
+            }
+            or {
+                c = [3]u32{w & 255, (w >> 8) & 255, (w >> 16) & 255};
+            }
+            out[k * 4]     = c[0]::u8;
+            out[k * 4 + 1] = c[1]::u8;
+            out[k * 4 + 2] = c[2]::u8;
+            out[k * 4 + 3] = 255;
+            k              = k + 1;
         }
     }
     buffer_unmap(staging, v);
