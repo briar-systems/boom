@@ -170,6 +170,7 @@ use boom.graphics.mesh.mesh_bounds_of;
 use boom.graphics.mesh.mesh_delete;
 use boom.graphics.mesh.mesh_draw;
 use boom.graphics.pass.PassCompatibility;
+use boom.graphics.pass.pass_compatibility;
 use boom.graphics.pass.pass_compatibility_one;
 use boom.graphics.physical.DeviceInfo;
 use boom.graphics.pipeline.Pipeline;
@@ -1765,6 +1766,13 @@ pub tag PassView: u8 {
 # clear:  the colour cleared to when the pass begins, or none to keep what is there
 # depth:  the depth-buffer convention of a 2D pass; a scene takes its camera's
 # cull:   whether the pass skips draws whose bounds are outside its view
+# colors: how many of the target's colour attachments, from the first, the pass
+#         draws into, or none for all of them; held to 1 through the count
+#
+# colors leaves the attachments after it out of the pass as they are, so the
+# pass may sample them. That is how a pass draws onto a target while reading
+# what an earlier pass wrote beside it, since an image may not be both an
+# attachment and a sampled texture of one pass. Ignored for the window.
 #
 # cull is on in every description boom builds, because a draw that cannot be
 # seen is not worth submitting and a game should not have to remember to ask.
@@ -1778,6 +1786,7 @@ pub rec PassDesc {
     clear:  opt[Vec4];
     depth:  DepthConvention;
     cull:   bool;
+    colors: opt[usize];
 }
 
 # a 3D scene pass description: perspective camera, depth test, opaque
@@ -1791,6 +1800,7 @@ pub fun pass_scene(camera: *Camera) PassDesc {
         clear:  opt[Vec4].some{vec4(0.08, 0.09, 0.12, 1.0)},
         depth:  camera_depth_convention(camera),
         cull:   true,
+        colors: opt[usize].none{},
     };
 }
 
@@ -1804,6 +1814,7 @@ pub fun pass_overlay() PassDesc {
         clear:  opt[Vec4].none{},
         depth:  DepthConvention.forward{},
         cull:   true,
+        colors: opt[usize].none{},
     };
 }
 
@@ -1826,6 +1837,7 @@ pub fun pass_world(camera: *Camera2D) PassDesc {
         clear:  opt[Vec4].none{},
         depth:  DepthConvention.forward{},
         cull:   true,
+        colors: opt[usize].none{},
     };
 }
 
@@ -2065,7 +2077,7 @@ pub fun pass_begin(r: *Renderer, d: *PassDesc) Pass {
     rbi.sType                    = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.pNext                    = nil;
     rbi.renderPass               = p.pass;
-    rbi.framebuffer              = target.framebuffer;
+    rbi.framebuffer              = target.framebuffers[p.targets - 1];
     rbi.renderArea.offset.x      = 0;
     rbi.renderArea.offset.y      = 0;
     rbi.renderArea.extent.width  = target.width::u32;
@@ -2126,10 +2138,14 @@ fun pass_resolve(r: *Renderer, d: *PassDesc) Pass {
         # PassDesc.clear selects the pass, and until now it did not: the target
         # path always began the clearing pass, so a game asking to preserve
         # what was there had its target wiped and nothing said so.
-        p.pass = target.pass;
-        if (sel d.clear.none) { p.pass = target.pass_load; }
-        p.targets       = render_target_count(target);
-        p.compatibility = target.compatibility;
+        p.targets = render_target_count(target);
+        if (sel d.colors.some) {
+            if (d.colors.some == 0)        { p.targets = 1; }
+            or (d.colors.some < p.targets) { p.targets = d.colors.some; }
+        }
+        p.pass = target.passes[p.targets - 1];
+        if (sel d.clear.none) { p.pass = target.loads[p.targets - 1]; }
+        p.compatibility = target.compatibilities[p.targets - 1];
     }
     or {
         p.width         = r.width;
@@ -3765,6 +3781,35 @@ test pass_scene__takes_view_and_depth_from_camera {
     val zn: f32 = (p.projection.m[2][2] * (0.0 - c.near)
         + p.projection.m[3][2]) / c.near;
     if (zn - 1.0 > 0.0001 || zn - 1.0 < 0.0 - 0.0001) { ret 4; }
+    ret 0;
+}
+
+test pass_resolve__draws_into_the_leading_colours_asked_for {
+    var r: Renderer;
+    var t: RenderTarget;
+    t.color_count = 3;
+    t.width       = 64;
+    t.height      = 32;
+    var fmts: [3]i32 = [3]i32{vk.FORMAT_R16G16B16A16_SFLOAT, vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_R8G8B8A8_UNORM};
+    var k:    usize  = 0;
+    for (k < 3) {
+        t.compatibilities[k] = pass_compatibility(?fmts[0], k + 1);
+        k                    = k + 1;
+    }
+    var d: PassDesc = pass_overlay();
+    d.target = opt[*RenderTarget].some{?t};
+    var all: Pass = pass_resolve(?r, ?d);
+    if (all.targets != 3 || all.compatibility.color_count != 3) { ret 1; }
+    d.colors = opt[usize].some{1};
+    var lead: Pass = pass_resolve(?r, ?d);
+    if (lead.targets != 1 || lead.compatibility.color_count != 1) { ret 2; }
+    d.colors = opt[usize].some{2};
+    var two: Pass = pass_resolve(?r, ?d);
+    if (two.targets != 2 || two.compatibility.color_formats[1] != vk.FORMAT_R8G8B8A8_UNORM) { ret 3; }
+    d.colors = opt[usize].some{0};
+    if (pass_resolve(?r, ?d).targets != 1) { ret 4; }
+    d.colors = opt[usize].some{9};
+    if (pass_resolve(?r, ?d).targets != 3) { ret 5; }
     ret 0;
 }
 
