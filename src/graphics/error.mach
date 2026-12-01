@@ -190,6 +190,8 @@ pub tag BufferError: u8 {
 # region:          a partial write whose rectangle falls outside the image
 # readback_format: the image format has no raw readback layout
 # readback_short:  the destination is smaller than the image; carries the bytes required
+# volumes:         a nil or deleted volume in a binding list; carries its index
+# too_many:        more volumes of one kind in a binding list than a STORAGE_SET holds; carries the count
 pub tag ImageError: u8 {
     empty;
     not_created;
@@ -197,6 +199,8 @@ pub tag ImageError: u8 {
     region;
     readback_format;
     readback_short: usize;
+    volumes:        usize;
+    too_many:       usize;
 }
 
 # why a shader was refused
@@ -467,6 +471,8 @@ fun image_message(e: ImageError) str {
     if (sel e.transition)      { ret "unhandled image layout transition"; }
     if (sel e.region)          { ret "the image region falls outside the image"; }
     if (sel e.readback_format) { ret "this image format does not support raw readback"; }
+    if (sel e.volumes)         { ret "a nil or deleted volume in a binding list"; }
+    if (sel e.too_many)        { ret "more volumes of one kind bound than a storage set holds"; }
     ret "the destination is smaller than the image";
 }
 

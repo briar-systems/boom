@@ -80,6 +80,7 @@ use boom.graphics.camera.camera_view;
 use boom.graphics.camera2d.Camera2D;
 use boom.graphics.camera2d.camera2d_matrix;
 use boom.graphics.camera2d.camera2d_visible;
+use boom.graphics.compute.Bindings;
 use boom.graphics.compute.BufferWrite;
 use boom.graphics.compute.Compute;
 use boom.graphics.compute.DISPATCH_ARGS_BYTES;
@@ -89,9 +90,10 @@ use boom.graphics.compute.StorageBuffer;
 use boom.graphics.compute.StorageSets;
 use boom.graphics.compute.batch_plan;
 use boom.graphics.compute.batch_run;
+use boom.graphics.compute.bindings_of;
+use boom.graphics.compute.bindings_valid;
 use boom.graphics.compute.readback_ready;
 use boom.graphics.compute.storage_barrier;
-use boom.graphics.compute.storage_bindings_valid;
 use boom.graphics.compute.storage_buffer_alloc;
 use boom.graphics.compute.storage_fits;
 use boom.graphics.compute.storage_sets_begin_frame;
@@ -264,6 +266,12 @@ use boom.graphics.vk.vk_dnit;
 use boom.graphics.vk.vk_init;
 use boom.graphics.vk.vk_memory_budget;
 use boom.graphics.vk.vk_wait_idle;
+use boom.graphics.volume.Volume;
+use boom.graphics.volume.VolumeFormat;
+use boom.graphics.volume.VolumeWrap;
+use boom.graphics.volume.volume_alloc;
+use boom.graphics.volume.volume_record_clear;
+use boom.graphics.volume.volume_record_general;
 use boom.math.aabb.Aabb;
 use boom.math.aabb.aabb_empty;
 use boom.math.aabb.aabb_transform;
@@ -4150,7 +4158,16 @@ fun barrier(r: *Renderer, cmd: vk.CommandBuffer, extra_stage: u32, extra_access:
 # ret: ok, or why nothing was recorded
 pub fun renderer_dispatch(r: *Renderer, c: *Compute, buffers: **StorageBuffer, count: usize,
     x: u32, y: u32, z: u32) err[Error] {
-    ret dispatch(r, c, buffers, count, x, y, z, nil, 0);
+    var b: Bindings = bindings_of(buffers, count);
+    ret dispatch(r, c, ?b, x, y, z, nil, 0);
+}
+
+# Dispatch a compute stage over buffers and volumes, as renderer_dispatch does
+# over buffers alone.
+# ---
+# b: what it binds, see boom.graphics.compute.Bindings
+pub fun renderer_dispatch_bound(r: *Renderer, c: *Compute, b: *Bindings, x: u32, y: u32, z: u32) err[Error] {
+    ret dispatch(r, c, b, x, y, z, nil, 0);
 }
 
 # Dispatch a compute stage with its workgroup counts read from a buffer.
@@ -4164,18 +4181,19 @@ pub fun renderer_dispatch(r: *Renderer, c: *Compute, buffers: **StorageBuffer, c
 pub fun renderer_dispatch_indirect(r: *Renderer, c: *Compute, buffers: **StorageBuffer, count: usize,
     args: *StorageBuffer, offset: usize) err[Error] {
     if (args == nil) { ret err[Error].err{Error.buffer{BufferError.empty{}}}; }
-    ret dispatch(r, c, buffers, count, 0, 0, 0, args, offset);
+    var b: Bindings = bindings_of(buffers, count);
+    ret dispatch(r, c, ?b, 0, 0, 0, args, offset);
 }
 
-fun dispatch(r: *Renderer, c: *Compute, buffers: **StorageBuffer, count: usize,
-    x: u32, y: u32, z: u32, args: *StorageBuffer, offset: usize) err[Error] {
+fun dispatch(r: *Renderer, c: *Compute, b: *Bindings, x: u32, y: u32, z: u32, args: *StorageBuffer,
+    offset: usize) err[Error] {
     val open: err[Error] = between_passes(r);
     if (sel open.err)         { ret open; }
     if (c == nil || !c.ready) { ret err[Error].err{Error.shader{ShaderError.undeclared{}}}; }
-    val valid: err[Error] = dispatch_valid(?r.vk.limits, buffers, count, args, offset);
+    val valid: err[Error] = dispatch_valid(?r.vk.limits, b, args, offset);
     if (sel valid.err) { ret valid; }
 
-    val taken: opt[vk.DescriptorSet] = storage_sets_take(?r.sets, ?r.vk, r.frame_index, buffers, count);
+    val taken: opt[vk.DescriptorSet] = storage_sets_take(?r.sets, ?r.vk, r.frame_index, b);
     if (sel taken.none) {
         r.dropped = r.dropped + 1;
         ret err[Error].err{Error.full{Capacity.storage_sets{}}};
@@ -4194,9 +4212,8 @@ fun dispatch(r: *Renderer, c: *Compute, buffers: **StorageBuffer, count: usize,
 }
 
 # whether a dispatch's buffers and indirect arguments can be bound
-fun dispatch_valid(l: *Limits, buffers: **StorageBuffer, count: usize, args: *StorageBuffer,
-    offset: usize) err[Error] {
-    val bound: err[Error] = storage_bindings_valid(buffers, count, l.max_dispatch_bindings);
+fun dispatch_valid(l: *Limits, b: *Bindings, args: *StorageBuffer, offset: usize) err[Error] {
+    val bound: err[Error] = bindings_valid(b, l.max_dispatch_bindings);
     if (sel bound.err) { ret bound; }
     if (args == nil)   { ret err[Error].ok{}; }
     if (!args.ready)   { ret err[Error].err{Error.buffer{BufferError.empty{}}}; }
@@ -4228,6 +4245,36 @@ pub fun renderer_storage_buffer(r: *Renderer, size: usize) res[StorageBuffer, Er
     barrier(r, cmd, 0, 0);
     outside_end(r, resume);
     ret made;
+}
+
+# Make a volume, moved to GENERAL and cleared to zero as part of the frame.
+#
+# Recorded here, behind a barrier, so everything recorded after it in the frame
+# sees a volume ready for a dispatch to write and a draw to sample. Delete it with
+# volume_delete. See boom.graphics.volume.
+# ---
+# r:      the renderer, with a frame open and no pass open
+# width:  texels along x
+# height: texels along y
+# depth:  texels along z
+# format: what each texel holds
+# wrap:   which axes a sample past an edge reads from the far side along
+# ret:    the volume, or why it could not be made, in which case nothing was recorded
+pub fun renderer_volume(r: *Renderer, width: u32, height: u32, depth: u32, format: VolumeFormat,
+    wrap: VolumeWrap) res[Volume, Error] {
+    val open: err[Error] = between_passes(r);
+    if (sel open.err) { ret res[Volume, Error].err{open.err}; }
+    val made: res[Volume, Error] = volume_alloc(renderer_device(r), width, height, depth, format, wrap);
+    if (sel made.err) { ret made; }
+    var v: Volume = made.ok;
+
+    val cmd:    vk.CommandBuffer = frame_command(r);
+    val resume: bool             = outside_begin(r);
+    volume_record_general(cmd, ?v);
+    volume_record_clear(cmd, ?v);
+    barrier(r, cmd, 0, 0);
+    outside_end(r, resume);
+    ret res[Volume, Error].ok{v};
 }
 
 # Copy the first len bytes of one storage buffer into another as part of the frame.
@@ -4593,7 +4640,16 @@ pub fun renderer_timer_take(r: *Renderer, t: *GpuTimer) opt[Duration] {
 pub fun pass_draw_storage(p: *Pass, buffers: **StorageBuffer, count: usize,
     vertices: u32, instances: u32, mat: *Material, t: *Transform, sh: *Shader) {
     if (vertices == 0 || instances == 0) { ret; }
-    pass_draw_pulled(p, buffers, count, vertices, instances, nil, 0, mat, t, sh);
+    var b: Bindings = bindings_of(buffers, count);
+    pass_draw_pulled(p, ?b, vertices, instances, nil, 0, mat, t, sh);
+}
+
+# pass_draw_storage over buffers and volumes: the volumes at IMAGE_BASE and
+# SAMPLED_BASE of STORAGE_SET, see boom.graphics.compute.Bindings.
+pub fun pass_draw_bound(p: *Pass, b: *Bindings, vertices: u32, instances: u32, mat: *Material, t: *Transform,
+    sh: *Shader) {
+    if (vertices == 0 || instances == 0) { ret; }
+    pass_draw_pulled(p, b, vertices, instances, nil, 0, mat, t, sh);
 }
 
 # pass_draw_storage with its counts read from a buffer: vertex count, instance
@@ -4606,14 +4662,14 @@ pub fun pass_draw_storage_indirect(p: *Pass, buffers: **StorageBuffer, count: us
         p.renderer.dropped = p.renderer.dropped + 1;
         ret;
     }
-    pass_draw_pulled(p, buffers, count, 0, 0, args, offset, mat, t, sh);
+    var b: Bindings = bindings_of(buffers, count);
+    pass_draw_pulled(p, ?b, 0, 0, args, offset, mat, t, sh);
 }
 
-fun pass_draw_pulled(p: *Pass, buffers: **StorageBuffer, count: usize,
-    vertices: u32, instances: u32, args: *StorageBuffer, offset: usize,
+fun pass_draw_pulled(p: *Pass, b: *Bindings, vertices: u32, instances: u32, args: *StorageBuffer, offset: usize,
     mat: *Material, t: *Transform, sh: *Shader) {
     val r: *Renderer = p.renderer;
-    if (!pulled_valid(?r.vk.limits, buffers, count, args, offset, mat, t, sh)) {
+    if (!pulled_valid(?r.vk.limits, b, args, offset, mat, t, sh)) {
         r.dropped = r.dropped + 1;
         ret;
     }
@@ -4646,7 +4702,7 @@ fun pass_draw_pulled(p: *Pass, buffers: **StorageBuffer, count: usize,
         r.dropped = r.dropped + 1;
         ret;
     }
-    val set: opt[vk.DescriptorSet] = storage_sets_take(?r.sets, ?r.vk, r.frame_index, buffers, count);
+    val set: opt[vk.DescriptorSet] = storage_sets_take(?r.sets, ?r.vk, r.frame_index, b);
     if (sel set.none) {
         r.dropped = r.dropped + 1;
         ret;
@@ -4667,10 +4723,10 @@ fun pass_draw_pulled(p: *Pass, buffers: **StorageBuffer, count: usize,
 }
 
 # whether a pulled draw names everything it needs
-fun pulled_valid(l: *Limits, buffers: **StorageBuffer, count: usize, args: *StorageBuffer,
-    offset: usize, mat: *Material, t: *Transform, sh: *Shader) bool {
+fun pulled_valid(l: *Limits, b: *Bindings, args: *StorageBuffer, offset: usize, mat: *Material, t: *Transform,
+    sh: *Shader) bool {
     if (mat == nil || t == nil || sh == nil) { ret false; }
-    val bound: err[Error] = storage_bindings_valid(buffers, count, l.max_draw_bindings);
+    val bound: err[Error] = bindings_valid(b, l.max_draw_bindings);
     if (sel bound.err) { ret false; }
     if (args == nil)   { ret true; }
     if (!args.ready)   { ret false; }
@@ -4708,14 +4764,15 @@ test pulled_valid__indirect_args_checked {
     l.max_draw_bindings = 4;
     args.ready          = true;
     args.buffer.size    = 32;
-    if (!pulled_valid(?l, nil, 0, nil, 0, ?mat, ?t, ?sh))    { ret 1; }
-    if (!pulled_valid(?l, nil, 0, ?args, 16, ?mat, ?t, ?sh)) { ret 2; }
+    var none_b: Bindings = bindings_of(nil, 0);
+    if (!pulled_valid(?l, ?none_b, nil, 0, ?mat, ?t, ?sh))    { ret 1; }
+    if (!pulled_valid(?l, ?none_b, ?args, 16, ?mat, ?t, ?sh)) { ret 2; }
     # four u32 past offset 20 overrun a 32-byte buffer
-    if (pulled_valid(?l, nil, 0, ?args, 20, ?mat, ?t, ?sh)) { ret 3; }
-    if (pulled_valid(?l, nil, 0, ?args, 2, ?mat, ?t, ?sh))  { ret 4; }
+    if (pulled_valid(?l, ?none_b, ?args, 20, ?mat, ?t, ?sh)) { ret 3; }
+    if (pulled_valid(?l, ?none_b, ?args, 2, ?mat, ?t, ?sh))  { ret 4; }
     args.ready = false;
-    if (pulled_valid(?l, nil, 0, ?args, 0, ?mat, ?t, ?sh)) { ret 5; }
-    if (pulled_valid(?l, nil, 0, nil, 0, nil, ?t, ?sh))    { ret 6; }
+    if (pulled_valid(?l, ?none_b, ?args, 0, ?mat, ?t, ?sh)) { ret 5; }
+    if (pulled_valid(?l, ?none_b, nil, 0, nil, ?t, ?sh))    { ret 6; }
     ret 0;
 }
 
@@ -4735,16 +4792,20 @@ test storage_bindings__dispatch_and_draw_at_minimum {
     list[1] = ?buf;
     list[2] = ?buf;
     list[3] = ?buf;
-    val four: err[Error] = dispatch_valid(?l, ?list[0], 4, nil, 0);
+    var b4:   Bindings   = bindings_of(?list[0], 4);
+    var b5:   Bindings   = bindings_of(?list[0], 5);
+    val four: err[Error] = dispatch_valid(?l, ?b4, nil, 0);
     if (!sel four.ok) { ret 1; }
-    val five: err[Error] = dispatch_valid(?l, ?list[0], 5, nil, 0);
+    val five: err[Error] = dispatch_valid(?l, ?b5, nil, 0);
     if (!(sel five.err && (sel five.err.buffer && (sel five.err.buffer.too_many
         && five.err.buffer.too_many == 5)))) { ret 2; }
     var mat: Material;
     var t:   Transform = transform_identity();
     var sh:  Shader;
-    if (pulled_valid(?l, ?list[0], 3, nil, 0, ?mat, ?t, ?sh))  { ret 3; }
-    if (!pulled_valid(?l, ?list[0], 2, nil, 0, ?mat, ?t, ?sh)) { ret 4; }
+    var b3:  Bindings  = bindings_of(?list[0], 3);
+    var b2:  Bindings  = bindings_of(?list[0], 2);
+    if (pulled_valid(?l, ?b3, nil, 0, ?mat, ?t, ?sh))  { ret 3; }
+    if (!pulled_valid(?l, ?b2, nil, 0, ?mat, ?t, ?sh)) { ret 4; }
     ret 0;
 }
 
