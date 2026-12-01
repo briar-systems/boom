@@ -220,6 +220,39 @@ pub fun spv_bindings_end(m: *u8, len: usize, set: u32) u32 {
     ret end;
 }
 
+# The distinct bindings a module declares in a descriptor set, written to out in
+# the order first met, at most cap of them; returns how many were found, which is
+# cap when there may be more.
+pub fun spv_bindings_list(m: *u8, len: usize, set: u32, out: *u32, cap: usize) usize {
+    if (!spv_is_module(m, len) || cap == 0) { ret 0; }
+    val words: usize = len / 4;
+    var n:     usize = 0;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val w: usize = spv_len(m, at);
+        if (w == 0) { ret n; }
+        if (spv_op(m, at) == OP_DECORATE && w >= 4 && spv_word(m, at + 2) == DEC_BINDING) {
+            val binding: u32      = spv_word(m, at + 3);
+            val s:       opt[u32] = spv_decoration_value(m, len, spv_word(m, at + 1), DEC_DESCRIPTOR_SET);
+            if (sel s.some && s.some == set) {
+                var seen: bool  = false;
+                var i:    usize = 0;
+                for (i < n && !seen) {
+                    seen = out[i] == binding;
+                    i    = i + 1;
+                }
+                if (!seen) {
+                    out[n] = binding;
+                    n      = n + 1;
+                    if (n == cap) { ret n; }
+                }
+            }
+        }
+        at = at + w;
+    }
+    ret n;
+}
+
 # Whether a module declares any variable at a descriptor set and binding.
 pub fun spv_declares_binding(m: *u8, len: usize, set: u32, binding: u32) bool {
     val v: opt[u32] = spv_variable_at_binding(m, len, set, binding);
