@@ -10,10 +10,7 @@
 #               them. Its limit is the CPU's arithmetic and the upload.
 #   draw calls  the CPU steps the bodies and submits each one as a mesh draw
 #               of its own, spun and placed by a transform, culled and given a
-#               uniform slot by boom. Its limit is boom's per-draw path and the
-#               frame's slot ceiling, which every pass shares: the bodies stop
-#               short of it by what the passes after the scene need, and the
-#               rest are counted as held back rather than drawn.
+#               uniform slot by boom. Its limit is boom's per-draw path.
 #
 # A path owns where the state lives, so switching paths places the swarm
 # afresh rather than carrying it across.
@@ -94,7 +91,6 @@ pub rec Look {
 # lights: lights in the scene
 # time:   the time the bodies are drawn at
 # eye:    the camera's place
-# spare:  draws to leave for the passes after the scene
 pub rec View {
     path:   usize;
     count:  usize;
@@ -105,7 +101,6 @@ pub rec View {
     lights: usize;
     time:   f32;
     eye:    gm.Vec3;
-    spare:  usize;
 }
 
 # the scene's resources
@@ -306,14 +301,14 @@ fun draw_body(s: *Scene, p: *gfx.Pass, mesh: *gfx.Mesh, i: usize, v: *View, t: *
 # r:   the renderer the pass is open on
 # p:   the pass
 # v:   what to draw
-# ret: bodies held back at the frame's draw ceiling, or why the pass refused
-#      the block
+# ret: bodies held back, none since a frame's draws have no ceiling, or why the
+#      pass refused the block
 pub fun scene_draw(s: *Scene, r: *gfx.Renderer, p: *gfx.Pass, v: *View) res[usize, gfx.Error] {
     set_look(s, v);
     val set: err[gfx.Error] = gfx.pass_set_user(p, (?s.look):~*u8, $size_of(Look));
     if (sel set.err) { ret res[usize, gfx.Error].err{set.err}; }
 
-    # the markers first, so the draw call path's ceiling never takes a light
+    # the markers first
     var t: gm.Transform = gm.transform_identity();
     t.scale = gm.vec3(MARKER_SIZE, MARKER_SIZE, MARKER_SIZE);
     var i: usize = 0;
@@ -329,11 +324,11 @@ pub fun scene_draw(s: *Scene, r: *gfx.Renderer, p: *gfx.Pass, v: *View) res[usiz
     if (v.path == PATH_DRAWS) {
         val mesh: *gfx.Mesh = ?s.meshes[v.shape];
         i = 0;
-        for (i < v.count && gfx.renderer_draws_left(r) > v.spare) {
+        for (i < v.count) {
             draw_body(s, p, mesh, i, v, ?t);
             i = i + 1;
         }
-        ret res[usize, gfx.Error].ok{v.count - i};
+        ret res[usize, gfx.Error].ok{0};
     }
     var bound: [3]*gfx.StorageBuffer;
     bound[0] = ?s.shape_buf;
