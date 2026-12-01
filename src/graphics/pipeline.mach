@@ -23,14 +23,19 @@ use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.limits.DRAW_STORAGE_BUFFERS;
+use boom.graphics.limits.IMAGE_BASE;
 use boom.graphics.limits.Limits;
+use boom.graphics.limits.MAX_IMAGE_BINDINGS;
+use boom.graphics.limits.MAX_SAMPLED_BINDINGS;
+use boom.graphics.limits.MAX_SET_BINDINGS;
 use boom.graphics.limits.MAX_STORAGE_BINDINGS;
+use boom.graphics.limits.SAMPLED_BASE;
 use boom.graphics.pass.MAX_COLOR_ATTACHMENTS;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
 use boom.graphics.spirv.FRAGMENT_ENTRY;
 use boom.graphics.spirv.VERTEX_ENTRY;
-use boom.graphics.spirvread.spv_bindings_end;
+use boom.graphics.spirvread.spv_bindings_list;
 use boom.graphics.storage.FRAME_STORAGE_BINDING;
 use boom.graphics.vertex.COMP_F32;
 use boom.graphics.vertex.COMP_I16;
@@ -97,13 +102,14 @@ pub val STORAGE_SET: u32 = 1;
 # set to any pipeline whose layout for that set is identically defined, so two
 # identical layouts are interchangeable and neither has to outlive the other.
 pub fun storage_set_layout(v: *Vk, out: *vk.DescriptorSetLayout) err[Error] {
-    var bindings: [MAX_STORAGE_BINDINGS]vk.DescriptorSetLayoutBinding;
+    var bindings: [MAX_SET_BINDINGS]vk.DescriptorSetLayoutBinding;
     val n:        usize = storage_set_bindings(?v.limits, ?bindings[0]);
     ret create_set_layout(v, ?bindings[0], n::u32, out);
 }
 
 # the STORAGE_SET layout's bindings for a device's limits, written to out, which
-# holds MAX_STORAGE_BINDINGS; returns how many
+# holds MAX_SET_BINDINGS: its buffers, then its volumes texel by texel at
+# IMAGE_BASE and sampled at SAMPLED_BASE; returns how many
 pub fun storage_set_bindings(l: *Limits, out: *vk.DescriptorSetLayoutBinding) usize {
     val n: usize = l.max_dispatch_bindings;
     var i: usize = 0;
@@ -118,21 +124,60 @@ pub fun storage_set_bindings(l: *Limits, out: *vk.DescriptorSetLayoutBinding) us
         out[i].pImmutableSamplers = nil;
         i                         = i + 1;
     }
-    ret n;
+    var k: usize = 0;
+    for (k < MAX_IMAGE_BINDINGS) {
+        out[i].binding            = (IMAGE_BASE + k)::u32;
+        out[i].descriptorType     = vk.DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        out[i].descriptorCount    = 1;
+        out[i].stageFlags         = vk.SHADER_STAGE_FRAGMENT_BIT | vk.SHADER_STAGE_COMPUTE_BIT;
+        out[i].pImmutableSamplers = nil;
+        i                         = i + 1;
+        k                         = k + 1;
+    }
+    k = 0;
+    for (k < MAX_SAMPLED_BINDINGS) {
+        out[i].binding            = (SAMPLED_BASE + k)::u32;
+        out[i].descriptorType     = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        out[i].descriptorCount    = 1;
+        out[i].stageFlags         = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT | vk.SHADER_STAGE_COMPUTE_BIT;
+        out[i].pImmutableSamplers = nil;
+        i                         = i + 1;
+        k                         = k + 1;
+    }
+    ret i;
 }
 
-# Whether a stage's STORAGE_SET bindings fit what its kind may bind: a compute
-# stage max_dispatch_bindings, a draw's stages max_draw_bindings.
+# Whether a stage's STORAGE_SET bindings fit what its kind may bind: buffers below
+# max_dispatch_bindings for a compute stage or max_draw_bindings for a draw's, and
+# volumes within their ranges at IMAGE_BASE and SAMPLED_BASE.
 #
 # A module declaring a binding past that builds a pipeline against a layout that
 # does not hold it for its stage, which Vulkan leaves undefined, so it is
 # refused with the binding it declared rather than handed to the driver.
 pub fun storage_bindings_fit(spv: *u8, len: usize, allowed: usize) err[Error] {
-    val end: u32 = spv_bindings_end(spv, len, STORAGE_SET);
-    if (end::usize > allowed) {
-        ret err[Error].err{Error.shader{ShaderError.storage_binding{end - 1}}};
+    var found: [MAX_SET_BINDINGS]u32;
+    val n:     usize = spv_bindings_list(spv, len, STORAGE_SET, ?found[0], MAX_SET_BINDINGS);
+    var i:     usize = 0;
+    for (i < n) {
+        val b: usize = found[i]::usize;
+        if (!binding_placed(b, allowed)) { ret err[Error].err{Error.shader{ShaderError.storage_binding{found[i]}}}; }
+        i = i + 1;
+    }
+    # a module declaring more than a layout could hold has one past every range
+    if (n == MAX_SET_BINDINGS) {
+        var all: [MAX_SET_BINDINGS + 1]u32;
+        if (spv_bindings_list(spv, len, STORAGE_SET, ?all[0], MAX_SET_BINDINGS + 1) > MAX_SET_BINDINGS) {
+            ret err[Error].err{Error.shader{ShaderError.storage_binding{all[MAX_SET_BINDINGS]}}};
+        }
     }
     ret err[Error].ok{};
+}
+
+# whether a STORAGE_SET binding falls where the layout holds one for a stage allowed that many buffers
+pub fun binding_placed(b: usize, allowed: usize) bool {
+    if (b < allowed && b < MAX_STORAGE_BINDINGS)                { ret true; }
+    if (b >= IMAGE_BASE && b < IMAGE_BASE + MAX_IMAGE_BINDINGS) { ret true; }
+    ret b >= SAMPLED_BASE && b < SAMPLED_BASE + MAX_SAMPLED_BINDINGS;
 }
 
 # Create a descriptor set layout from a list of bindings, which may be empty.
@@ -1088,14 +1133,14 @@ test storage_set_bindings__each_stage_within_minimum {
     src.maxDescriptorSetStorageBuffers      = 24;
     var none:     Reported = reported_none();
     var l:        Limits   = limits_from(?src, ?none);
-    var bindings: [MAX_STORAGE_BINDINGS]vk.DescriptorSetLayoutBinding;
+    var bindings: [MAX_SET_BINDINGS]vk.DescriptorSetLayoutBinding;
     val n:        usize    = storage_set_bindings(?l, ?bindings[0]);
-    if (n != 4) { ret 1; }
+    if (n != 4 + MAX_IMAGE_BINDINGS + MAX_SAMPLED_BINDINGS) { ret 1; }
     var vert: u32   = DRAW_STORAGE_BUFFERS;
     var frag: u32   = DRAW_STORAGE_BUFFERS;
     var comp: u32   = 0;
     var i:    usize = 0;
-    for (i < n) {
+    for (i < 4) {
         if (bindings[i].binding != i::u32)                                { ret 2; }
         if ((bindings[i].stageFlags & vk.SHADER_STAGE_VERTEX_BIT) != 0)   { vert = vert + 1; }
         if ((bindings[i].stageFlags & vk.SHADER_STAGE_FRAGMENT_BIT) != 0) { frag = frag + 1; }
@@ -1106,6 +1151,17 @@ test storage_set_bindings__each_stage_within_minimum {
     # the bindings a draw may name are the ones its stages see
     if ((bindings[1].stageFlags & vk.SHADER_STAGE_FRAGMENT_BIT) == 0) { ret 4; }
     if ((bindings[2].stageFlags & vk.SHADER_STAGE_VERTEX_BIT) != 0)   { ret 5; }
+    # the volumes follow at their own bases, texel by texel then sampled
+    if (bindings[4].binding != IMAGE_BASE::u32 || bindings[4].descriptorType != vk.DESCRIPTOR_TYPE_STORAGE_IMAGE) { ret 6; }
+    val s: usize = 4 + MAX_IMAGE_BINDINGS;
+    if (bindings[s].binding != SAMPLED_BASE::u32
+        || bindings[s].descriptorType != vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) { ret 7; }
+    # a buffer past what a stage may bind is refused, a volume in its range placed
+    if (binding_placed(4, 4))                                                                                 { ret 8; }
+    if (!binding_placed(IMAGE_BASE + 1, 4))                                                                   { ret 9; }
+    if (!binding_placed(SAMPLED_BASE, 4))                                                                     { ret 10; }
+    if (binding_placed(IMAGE_BASE + MAX_IMAGE_BINDINGS, 4) && IMAGE_BASE + MAX_IMAGE_BINDINGS < SAMPLED_BASE) { ret 11; }
+    if (binding_placed(SAMPLED_BASE + MAX_SAMPLED_BINDINGS, 4))                                               { ret 12; }
     ret 0;
 }
 
