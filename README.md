@@ -168,11 +168,12 @@ library artifact's requirements travel with the dependency.
 
 **Every draw takes a uniform slot.** A Vulkan draw reads a buffer range that
 must already hold its values when the command buffer executes, so each draw
-writes its own slot of a per-frame ring. A frame therefore has a bounded number
-of draws, and `renderer_dropped` reports any it refused rather than letting them
-silently not appear. Every pass shares that budget, an overlay's included, so a
-game issuing draws by the thousand checks `renderer_draws_left` as it goes and
-keeps back what its later passes need.
+writes its own slot of a per-frame ring. The ring's blocks grow on demand, as
+do the descriptor blocks and storage sets behind them and the per-frame storage
+buffer, up to the device's own limits rather than a ceiling of boom's, so a
+scene issuing draws by the thousand never starves the overlay drawn after it.
+`renderer_dropped` reports any draw refused for memory rather than letting it
+silently not appear.
 
 **A game's own shading has two budgets, and the difference between them
 matters.** boom ships one lit program as a default and does not intend to grow a
@@ -261,9 +262,11 @@ work that would otherwise still be in flight.
 belongs to the presentation engine, so there is no reading back what was shown.
 `renderer_capture` instead arms a copy of the frame being drawn, taken between
 its last pass and the present, and `renderer_end_frame` delivers it into the
-caller's buffer of `renderer_window_bytes` bytes in the swapchain's packed
-format (`renderer_window_bgra` gives the order, and unlike a target the bytes
-are what the display receives, not decoded). It waits for that frame, so it
+caller's buffer of `renderer_window_bytes` bytes as RGBA at eight bits a
+channel, whatever the swapchain packs (unlike a target the values are what the
+display receives, not decoded). The surface is 10-bit where the device offers
+one with an sRGB colour space, so a game's last stage writes sRGB-encoded values
+itself when `renderer_is_srgb` says the surface does not encode. It waits for that frame, so it
 costs the overlap with the next. A surface may withhold `TRANSFER_SRC` on its
 images and then the window cannot be read at all: `renderer_window_readable`
 says so, and the capture is refused with `RendererError.window_readback`. boom
@@ -423,7 +426,12 @@ built into a pipeline, and both are created against the `Device` like any other
 resource. Between passes a frame records `renderer_buffer_update` (a step's
 parameters), `renderer_dispatch` or `renderer_dispatch_indirect` (the step), and
 `renderer_readback` (a few bytes back to the CPU, taken with
-`renderer_readback_take` a couple of frames later, never stalling). A pass then
+`renderer_readback_take` a couple of frames later, never stalling).
+`renderer_buffer_update_batch` lands many writes with one copy, in the order
+given, so a later write over an earlier one wins. `renderer_buffer_copy` copies
+one storage buffer into another in the frame, for growing a buffer, and
+`renderer_readback_target` reads a render target's attachment back in its
+native format. A pass then
 draws straight from the buffers with `pass_draw_storage` or
 `pass_draw_storage_indirect`, whose vertex stage places each vertex from its
 `vertex_index`, `instance_index` and the buffers, with no mesh at all.
@@ -433,6 +441,18 @@ Every call takes its buffers as a list, and the buffer at index n arrives at
 dispatch and a draw alike. The renderer puts a barrier on each side of every
 dispatch, update and readback, so what a dispatch writes is what the passes
 after it draw, and a game never states a stage or an access mask.
+
+A `Volume` is a 3D image a dispatch writes texel by texel and any stage samples
+filtered, made in a frame by `renderer_volume` in one of the `VolumeFormat`s and
+deleted with `volume_delete`. It sits in GENERAL layout for life, so the barrier
+around every dispatch orders it and a game states no transition, and it carries
+its own linear sampler whose `VolumeWrap` repeats or clamps each axis
+(`volume_clamped()` for a field, `volume_tiled()` for a tiling noise). A
+`Bindings` names a call's buffers and volumes for `renderer_dispatch_bound` and
+`pass_draw_bound`: buffer n arrives at `#[gpu.storage(1, n)]`, a volume written
+or read texel by texel at `IMAGE_BASE` (16) plus its place in the list, and a
+sampled one at `SAMPLED_BASE` (20) plus its place, up to `MAX_IMAGE_BINDINGS`
+and `MAX_SAMPLED_BINDINGS`.
 
 ```mach
 # once
@@ -451,9 +471,7 @@ gfx.pass_draw_storage(?p, ?drawn[0], 1, 6, cell_count, ?mat, ?xf, ?cell_shader);
 
 `demo/compute` steps a pool of cells twice, once from counts the first step
 wrote, reads the pool and its activity flags back, and checks the pixels the
-pulled draw covered. Storage images, workgroup shared memory, barriers inside a
-stage and atomics wait on compiler support
-([mach#4252](https://github.com/briar-systems/mach/issues/4252)).
+pulled draw covered.
 
 ### blit
 
@@ -527,8 +545,7 @@ circles and can be dragged and zoomed. Three paths run the same swarm through
 different parts of the engine: a compute stage steps it for one instanced
 `pass_draw_storage` pull, the CPU steps it and uploads the state through
 `renderer_buffer_update_batch` for that draw, or the CPU steps it and submits
-every body as a `pass_draw_shaded` of its own until the frame's draw slots run
-out. A blit panel reads out the frame rate and a frame time chart, triangles,
+every body as a `pass_draw_shaded` of its own. A blit panel reads out the frame rate and a frame time chart, triangles,
 draw, drop, cull and held-back counts, bytes uploaded, CPU time per section and
 GPU timer ranges, and carries a control for every load knob: path, count, shape,
 size, lights, glow, fog and camera orbit. `--ramp` grows the swarm until frames
