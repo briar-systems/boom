@@ -67,11 +67,13 @@ use vk.lib.vk;
 # rgba8_srgb:   eight-bit colour with an sRGB transfer
 # rgba8_unorm:  eight-bit data read as stored
 # rgba16_float: half-float channels that keep values above one
+# rgba32_float: full-precision float channels for G-buffer and depth/distance data
 pub tag RenderFormat: u8 {
     surface;
     rgba8_srgb;
     rgba8_unorm;
     rgba16_float;
+    rgba32_float;
 }
 
 # One format per colour attachment in an offscreen target.
@@ -108,6 +110,7 @@ pub fun render_target_desc_mrt(formats: *RenderFormat, count: usize) RenderTarge
 
 # Bytes occupied by one texel of a public render format.
 pub fun render_format_bytes(format: RenderFormat) usize {
+    if (sel format.rgba32_float) { ret 16; }
     if (sel format.rgba16_float) { ret 8; }
     ret 4;
 }
@@ -117,6 +120,7 @@ fun render_vk_format(d: *Device, format: RenderFormat) i32 {
     if (sel format.rgba8_srgb)   { ret vk.FORMAT_R8G8B8A8_SRGB; }
     if (sel format.rgba8_unorm)  { ret vk.FORMAT_R8G8B8A8_UNORM; }
     if (sel format.rgba16_float) { ret vk.FORMAT_R16G16B16A16_SFLOAT; }
+    if (sel format.rgba32_float) { ret vk.FORMAT_R32G32B32A32_SFLOAT; }
     ret d.vk.color_format;
 }
 
@@ -125,11 +129,13 @@ fun render_vk_format(d: *Device, format: RenderFormat) i32 {
 fun render_format_supported(d: *Device, format: i32) bool {
     var props: vk.FormatProperties;
     vk.vkGetPhysicalDeviceFormatProperties(d.vk.physical, format, ?props);
-    val need: u32 = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+    var need: u32 = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
         | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT
-        | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
         | vk.FORMAT_FEATURE_TRANSFER_DST_BIT
         | vk.FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    if (format != vk.FORMAT_R32G32B32A32_SFLOAT) {
+        need = need | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    }
     ret (props.optimalTilingFeatures & need) == need;
 }
 
