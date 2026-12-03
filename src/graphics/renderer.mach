@@ -178,6 +178,9 @@ use boom.graphics.pipeline.STORAGE_SET;
 use boom.graphics.pipeline.pipeline_bind_scissored;
 use boom.graphics.require.Requirements;
 use boom.graphics.require.requirements_none;
+use boom.graphics.retire.retire_dnit;
+use boom.graphics.retire.retire_init;
+use boom.graphics.retire.retire_open;
 use boom.graphics.retire.retire_pending;
 use boom.graphics.shader.Shader;
 use boom.graphics.shader.shader_pipeline;
@@ -1692,21 +1695,36 @@ test renderer__window_readback_follows_swapchain {
     ret 0;
 }
 
-test renderer_retire_mesh__moves_live_count {
+test renderer_retire_mesh__moves_live_count_only_for_a_held_mesh {
     var r: Renderer;
     r.ready_dev      = false;
     r.vk.live.meshes = 1;
+    retire_init(?r.vk.retire);
     var m: Mesh;
-    m.vertices.handle = nil;
+    m.vertices.handle = 1::vk.Buffer;
+    m.vertices.memory = nil;
+    m.vertices.mapped = nil;
     m.indices.handle  = nil;
     val refused: err[Error] = renderer_retire_mesh(?r, ?m);
     if (!sel refused.err)      { ret 1; }
     if (r.vk.live.meshes != 1) { ret 2; }
     r.ready_dev = true;
     r.dev.vk    = ?r.vk;
+    # a frame in flight holds the buffer in the queue, so it is never destroyed here
+    retire_open(?r.vk.retire);
     val retired: err[Error] = renderer_retire_mesh(?r, ?m);
-    if (!sel retired.ok)       { ret 3; }
-    if (r.vk.live.meshes != 0) { ret 4; }
+    if (!sel retired.ok)                   { ret 3; }
+    if (r.vk.live.meshes != 0)             { ret 4; }
+    if (retire_pending(?r.vk.retire) != 1) { ret 5; }
+    # the mesh now holds nothing, so retiring it again leaves another mesh counted
+    r.vk.live.meshes = 1;
+    val again: err[Error] = renderer_retire_mesh(?r, ?m);
+    if (!sel again.ok)                     { ret 6; }
+    if (r.vk.live.meshes != 1)             { ret 7; }
+    if (retire_pending(?r.vk.retire) != 1) { ret 8; }
+    # the queued handle is not a device object: drop it before releasing the queue
+    r.vk.retire.head = r.vk.retire.len;
+    retire_dnit(?r.vk.retire, nil);
     ret 0;
 }
 
