@@ -215,7 +215,9 @@ pub tag BlendMode: u8 {
 # ---
 # blend:               How fragment output combines with the colour attachment.
 # cull:                Back-face culling. Off for 2D, where quads may be wound either way.
-# depth:               Depth test and write. Off for overlays drawn in submission order.
+# depth:               Depth test. Off for overlays drawn in submission order.
+# depth_write:         Whether passing fragments write to the depth buffer. Ignored when depth is false.
+# depth_equal:         Whether fragments at equal depth pass the depth test (useful for far-plane sky passes).
 # depth_bias:          Whether rasterized depth is offset before depth testing and fragment shading.
 # depth_bias_constant: Constant depth offset in implementation-dependent depth units.
 # depth_bias_clamp:    Maximum absolute depth offset. Zero leaves the offset unclamped.
@@ -225,6 +227,8 @@ pub rec PipelineDesc {
     blend:               BlendMode;
     cull:                bool;
     depth:               bool;
+    depth_write:         bool;
+    depth_equal:         bool;
     depth_bias:          bool;
     depth_bias_constant: f32;
     depth_bias_clamp:    f32;
@@ -238,6 +242,8 @@ pub fun pipeline_desc_3d() PipelineDesc {
     d.blend               = BlendMode.opaque{};
     d.cull                = true;
     d.depth               = true;
+    d.depth_write         = true;
+    d.depth_equal         = false;
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -252,6 +258,8 @@ pub fun pipeline_desc_2d() PipelineDesc {
     d.blend               = BlendMode.source_alpha{};
     d.cull                = false;
     d.depth               = false;
+    d.depth_write         = false;
+    d.depth_equal         = false;
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -803,10 +811,10 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     ds.depthTestEnable  = vk.FALSE;
     ds.depthWriteEnable = vk.FALSE;
     if (d.depth) {
-        ds.depthTestEnable  = vk.TRUE;
-        ds.depthWriteEnable = vk.TRUE;
+        ds.depthTestEnable = vk.TRUE;
+        if (d.depth_write) { ds.depthWriteEnable = vk.TRUE; }
     }
-    ds.depthCompareOp        = depth_compare_op(depth);
+    ds.depthCompareOp        = depth_compare_op(depth, d.depth_equal);
     ds.depthBoundsTestEnable = vk.FALSE;
     ds.stencilTestEnable     = vk.FALSE;
     ds.minDepthBounds        = 0.0;
@@ -889,8 +897,12 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     ret err[Error].ok{};
 }
 
-fun depth_compare_op(depth: DepthConvention) i32 {
-    if (sel depth.reversed) { ret vk.COMPARE_OP_GREATER; }
+fun depth_compare_op(depth: DepthConvention, equal: bool) i32 {
+    if (sel depth.reversed) {
+        if (equal) { ret vk.COMPARE_OP_GREATER_OR_EQUAL; }
+        ret vk.COMPARE_OP_GREATER;
+    }
+    if (equal) { ret vk.COMPARE_OP_LESS_OR_EQUAL; }
     ret vk.COMPARE_OP_LESS;
 }
 

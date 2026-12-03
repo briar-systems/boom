@@ -775,9 +775,13 @@ pub fun mesh_load(d: *Device, path: str) res[Mesh, Error] {
 # ---
 # d: the upload context the mesh was created against
 # m: mesh to delete; the handle must not be used afterward
+#
+# A mesh never made, or deleted already, holds no buffers and is not counted
+# again, so a release path may delete whatever it might hold.
 pub fun mesh_delete(d: *Device, m: *Mesh) {
+    val held: bool = m.vertices.handle != nil;
     mesh_release_owned(d, m);
-    if (d.vk.live.meshes > 0) { d.vk.live.meshes = d.vk.live.meshes - 1; }
+    if (held && d.vk.live.meshes > 0) { d.vk.live.meshes = d.vk.live.meshes - 1; }
 }
 
 # The same release, uncounted, for a mesh made by mesh_owned.
