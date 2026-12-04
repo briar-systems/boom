@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-04
+
+### Added
+- `DepthCompare` names a pipeline's depth test by depth order (`nearer`, `nearer_or_equal`, `equal`, `farther_or_equal`, `farther`, `always`, `never`), so one `PipelineDesc` tests the same way under a forward or a reversed depth convention (#350).
+- `Image.features` holds the device's optimal-tiling features for the image's format, read at creation, with `format_features`, `image_filterable` and `texture_filter_allowed` to ask them (#349).
+- `blend_refused_at` names the first colour attachment a blend mode cannot be applied to, and `PassCompatibility` and `pass_compatibility` are public so a caller of `pipeline_init` can build one (#349).
+
+### Changed
+- `PipelineDesc.depth_equal` is replaced by `PipelineDesc.depth_compare`. The builders set `DepthCompare.nearer`, the old default, and `depth_equal = true` becomes `DepthCompare.nearer_or_equal` (#350).
+- `pipeline_init`, `pipeline_init_depth` and `pipeline_init_sets` take the pass's `*PassCompatibility` in place of an attachment count (#349).
+- A linear material binding of a texture the device cannot filter is refused with `MaterialError.unfilterable`, a batched run that states linear on one is dropped and counted, a blending pipeline into an attachment that cannot blend is refused with `PipelineError.blend_unsupported`, and `volume_alloc` refuses a format the device cannot store, sample and filter with `ImageError.format_unsupported`. Each was undefined behaviour on devices without the optional features, which rgba32_float is the format to lack (#349).
+- A render target's format is checked only for what every target needs (drawing, sampling, upload and readback). Filtering and blending are checked where a binding or pipeline asks for them (#349).
+
+### Fixed
+- Raw readback sizes rgba32_float at 16 bytes a texel and the 10-bit surface formats at 4, instead of refusing them or reading them short, and `render_target_read` refuses every format that is not eight bits a channel (#348).
+
 ## [0.52.0] - 2026-12-03
 
 ### Added
