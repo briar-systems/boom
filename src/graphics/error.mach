@@ -184,14 +184,15 @@ pub tag BufferError: u8 {
 
 # why an image operation was refused
 # ---
-# empty:           an image with a zero dimension
-# not_created:     the image was never created
-# transition:      a layout transition boom does not perform
-# region:          a partial write whose rectangle falls outside the image
-# readback_format: the image format has no raw readback layout
-# readback_short:  the destination is smaller than the image; carries the bytes required
-# volumes:         a nil or deleted volume in a binding list; carries its index
-# too_many:        more volumes of one kind in a binding list than a STORAGE_SET holds; carries the count
+# empty:              an image with a zero dimension
+# not_created:        the image was never created
+# transition:         a layout transition boom does not perform
+# region:             a partial write whose rectangle falls outside the image
+# readback_format:    the image format has no raw readback layout
+# readback_short:     the destination is smaller than the image; carries the bytes required
+# volumes:            a nil or deleted volume in a binding list; carries its index
+# too_many:           more volumes of one kind in a binding list than a STORAGE_SET holds; carries the count
+# format_unsupported: the device lacks a feature the image's format needs for its use
 pub tag ImageError: u8 {
     empty;
     not_created;
@@ -201,6 +202,7 @@ pub tag ImageError: u8 {
     readback_short: usize;
     volumes:        usize;
     too_many:       usize;
+    format_unsupported;
 }
 
 # why a shader was refused
@@ -222,11 +224,14 @@ pub tag ShaderError: u8 {
 
 # why a pipeline or its layout was refused
 # ---
-# no_bindings:      a descriptor set layout declared with no bindings
-# vertex_attribute: a vertex attribute Vulkan cannot express
+# no_bindings:       a descriptor set layout declared with no bindings
+# vertex_attribute:  a vertex attribute Vulkan cannot express
+# blend_unsupported: a blending pipeline for a pass whose attachment, at this
+#                    index, has a format the device cannot blend
 pub tag PipelineError: u8 {
     no_bindings;
     vertex_attribute;
+    blend_unsupported: usize;
 }
 
 # why a render target operation was refused
@@ -466,13 +471,14 @@ fun buffer_message(e: BufferError) str {
 }
 
 fun image_message(e: ImageError) str {
-    if (sel e.empty)           { ret "cannot create a zero-sized image"; }
-    if (sel e.not_created)     { ret "the image was never created"; }
-    if (sel e.transition)      { ret "unhandled image layout transition"; }
-    if (sel e.region)          { ret "the image region falls outside the image"; }
-    if (sel e.readback_format) { ret "this image format does not support raw readback"; }
-    if (sel e.volumes)         { ret "a nil or deleted volume in a binding list"; }
-    if (sel e.too_many)        { ret "more volumes of one kind bound than a storage set holds"; }
+    if (sel e.empty)              { ret "cannot create a zero-sized image"; }
+    if (sel e.not_created)        { ret "the image was never created"; }
+    if (sel e.transition)         { ret "unhandled image layout transition"; }
+    if (sel e.region)             { ret "the image region falls outside the image"; }
+    if (sel e.readback_format)    { ret "this image format does not support raw readback"; }
+    if (sel e.volumes)            { ret "a nil or deleted volume in a binding list"; }
+    if (sel e.too_many)           { ret "more volumes of one kind bound than a storage set holds"; }
+    if (sel e.format_unsupported) { ret "the device cannot use this image format the way it is needed"; }
     ret "the destination is smaller than the image";
 }
 
@@ -487,7 +493,8 @@ fun shader_message(e: ShaderError) str {
 }
 
 fun pipeline_message(e: PipelineError) str {
-    if (sel e.no_bindings) { ret "a descriptor set layout with no bindings"; }
+    if (sel e.no_bindings)       { ret "a descriptor set layout with no bindings"; }
+    if (sel e.blend_unsupported) { ret "a blend into a colour attachment whose format the device cannot blend"; }
     ret "vertex format has an attribute Vulkan cannot express";
 }
 

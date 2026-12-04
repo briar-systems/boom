@@ -15,6 +15,7 @@
 # pipeline on every window resize. Declaring them dynamic costs one command per
 # frame and makes a resize touch only the swapchain.
 
+use boom.graphics.depth.DepthCompare;
 use boom.graphics.depth.DepthConvention;
 use boom.graphics.error.Error;
 use boom.graphics.error.PipelineError;
@@ -22,6 +23,7 @@ use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
+use boom.graphics.image.format_features;
 use boom.graphics.limits.DRAW_STORAGE_BUFFERS;
 use boom.graphics.limits.IMAGE_BASE;
 use boom.graphics.limits.Limits;
@@ -31,6 +33,7 @@ use boom.graphics.limits.MAX_SET_BINDINGS;
 use boom.graphics.limits.MAX_STORAGE_BINDINGS;
 use boom.graphics.limits.SAMPLED_BASE;
 use boom.graphics.pass.MAX_COLOR_ATTACHMENTS;
+use boom.graphics.pass.PassCompatibility;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
 use boom.graphics.spirv.FRAGMENT_ENTRY;
@@ -217,7 +220,7 @@ pub tag BlendMode: u8 {
 # cull:                Back-face culling. Off for 2D, where quads may be wound either way.
 # depth:               Depth test. Off for overlays drawn in submission order.
 # depth_write:         Whether passing fragments write to the depth buffer. Ignored when depth is false.
-# depth_equal:         Whether fragments at equal depth pass the depth test (useful for far-plane sky passes).
+# depth_compare:       Which fragments pass the depth test, by depth order. Ignored when depth is false.
 # depth_bias:          Whether rasterized depth is offset before depth testing and fragment shading.
 # depth_bias_constant: Constant depth offset in implementation-dependent depth units.
 # depth_bias_clamp:    Maximum absolute depth offset. Zero leaves the offset unclamped.
@@ -228,7 +231,7 @@ pub rec PipelineDesc {
     cull:                bool;
     depth:               bool;
     depth_write:         bool;
-    depth_equal:         bool;
+    depth_compare:       DepthCompare;
     depth_bias:          bool;
     depth_bias_constant: f32;
     depth_bias_clamp:    f32;
@@ -243,7 +246,7 @@ pub fun pipeline_desc_3d() PipelineDesc {
     d.cull                = true;
     d.depth               = true;
     d.depth_write         = true;
-    d.depth_equal         = false;
+    d.depth_compare       = DepthCompare.nearer{};
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -259,7 +262,7 @@ pub fun pipeline_desc_2d() PipelineDesc {
     d.cull                = false;
     d.depth               = false;
     d.depth_write         = false;
-    d.depth_equal         = false;
+    d.depth_compare       = DepthCompare.nearer{};
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -638,26 +641,60 @@ fun blend_attachment(mode: BlendMode) vk.PipelineColorBlendAttachmentState {
     ret cb;
 }
 
+# The first colour attachment a blend mode cannot be applied to.
+#
+# Blending is an optional feature per format: every 8-bit and 16-bit float
+# colour format has it, but a device may refuse it for rgba32_float, and a
+# pipeline that blends into such an attachment is invalid there. Opaque writes
+# need no feature, so they are never refused.
+# ---
+# mode:     the pipeline's blend mode
+# features: the format features of each attachment, count of them
+# count:    the attachment count
+# ret:      the index of the first attachment that cannot blend, or none
+pub fun blend_refused_at(mode: BlendMode, features: *u32, count: usize) opt[usize] {
+    if (sel mode.opaque) { ret opt[usize].none{}; }
+    var i: usize = 0;
+    for (i < count) {
+        if ((features[i] & vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0) {
+            ret opt[usize].some{i};
+        }
+        i = i + 1;
+    }
+    ret opt[usize].none{};
+}
+
+# the attachment count a pipeline's blend state is sized to, at least one
+fun attachment_count(compatibility: *PassCompatibility) usize {
+    var n: usize = compatibility.color_count;
+    if (n == 0)                    { n = 1; }
+    if (n > MAX_COLOR_ATTACHMENTS) { n = MAX_COLOR_ATTACHMENTS; }
+    ret n;
+}
+
 # Build a graphics pipeline from two SPIR-V modules and a vertex format.
-# `targets` is the colour attachment count of the pass this is built against.
-# The blend state must have one entry per attachment or the pipeline is invalid
-# in that pass, and the count is not recoverable from a vk.RenderPass handle, so
-# it travels alongside it.
-pub fun pipeline_init(p: *Pipeline, v: *Vk, pass: vk.RenderPass, targets: usize,
+#
+# `compatibility` is the colour attachment formats of the pass this is built
+# against. The blend state must have one entry per attachment or the pipeline is
+# invalid in that pass, and a blending pipeline is only valid where every
+# attachment's format can blend. Neither is recoverable from a vk.RenderPass
+# handle, so they travel alongside it, and a blend an attachment cannot take is
+# refused with PipelineError.blend_unsupported naming that attachment.
+pub fun pipeline_init(p: *Pipeline, v: *Vk, pass: vk.RenderPass, compatibility: *PassCompatibility,
     f: *VertexFormat, d: *PipelineDesc,
     vert: *u8, vlen: usize, frag: *u8, flen: usize,
     layout: *SetLayout) err[Error] {
-    ret pipeline_init_depth(p, v, pass, targets, f, d, DepthConvention.forward{},
+    ret pipeline_init_depth(p, v, pass, compatibility, f, d, DepthConvention.forward{},
         vert, vlen, frag, flen, layout);
 }
 
 # build a pipeline for an explicit pass depth convention
 pub fun pipeline_init_depth(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
-    targets: usize, f: *VertexFormat,
+    compatibility: *PassCompatibility, f: *VertexFormat,
     d: *PipelineDesc, depth: DepthConvention,
     vert: *u8, vlen: usize, frag: *u8, flen: usize,
     layout: *SetLayout) err[Error] {
-    ret pipeline_init_sets(p, v, pass, targets, f, d, depth, vert, vlen, frag, flen, layout, false);
+    ret pipeline_init_sets(p, v, pass, compatibility, f, d, depth, vert, vlen, frag, flen, layout, false);
 }
 
 # build a pipeline, with the STORAGE_SET in its layout when storage is set
@@ -665,7 +702,7 @@ pub fun pipeline_init_depth(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
 # a game's Shader always takes it, so any of its stages may read a game's
 # storage buffers. the built-in programs never read one and do not.
 pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
-    targets: usize, f: *VertexFormat,
+    compatibility: *PassCompatibility, f: *VertexFormat,
     d: *PipelineDesc, depth: DepthConvention,
     vert: *u8, vlen: usize, frag: *u8, flen: usize,
     layout: *SetLayout, storage: bool) err[Error] {
@@ -676,6 +713,18 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     p.storage    = nil;
 
     if (!v.ready) { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
+
+    val n:        usize = attachment_count(compatibility);
+    var features: [4]u32;
+    var fi:       usize = 0;
+    for (fi < n) {
+        features[fi] = format_features(v, compatibility.color_formats[fi]);
+        fi           = fi + 1;
+    }
+    val refused: opt[usize] = blend_refused_at(d.blend, ?features[0], n);
+    if (sel refused.some) {
+        ret err[Error].err{Error.pipeline{PipelineError.blend_unsupported{refused.some}}};
+    }
 
     if (storage) {
         val vf: err[Error] = storage_bindings_fit(vert, vlen, v.limits.max_draw_bindings);
@@ -814,7 +863,7 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
         ds.depthTestEnable = vk.TRUE;
         if (d.depth_write) { ds.depthWriteEnable = vk.TRUE; }
     }
-    ds.depthCompareOp        = depth_compare_op(depth, d.depth_equal);
+    ds.depthCompareOp        = depth_compare_op(depth, d.depth_compare);
     ds.depthBoundsTestEnable = vk.FALSE;
     ds.stencilTestEnable     = vk.FALSE;
     ds.minDepthBounds        = 0.0;
@@ -826,9 +875,6 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     # beside a normal map wants no blending on any of them, and a game that
     # wants them to differ wants separate passes rather than a per-attachment
     # blend description this API does not carry.
-    var n: usize = targets;
-    if (n == 0)                    { n = 1; }
-    if (n > MAX_COLOR_ATTACHMENTS) { n = MAX_COLOR_ATTACHMENTS; }
     var cbs: [4]vk.PipelineColorBlendAttachmentState;
     var bi:  usize = 0;
     for (bi < n) {
@@ -897,13 +943,26 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     ret err[Error].ok{};
 }
 
-fun depth_compare_op(depth: DepthConvention, equal: bool) i32 {
-    if (sel depth.reversed) {
-        if (equal) { ret vk.COMPARE_OP_GREATER_OR_EQUAL; }
-        ret vk.COMPARE_OP_GREATER;
+# The comparison operator for a depth order under a convention.
+#
+# A reversed buffer stores nearer fragments as larger values, so every ordered
+# compare swaps its operator there. equal, always and never do not depend on
+# the order.
+fun depth_compare_op(depth: DepthConvention, compare: DepthCompare) i32 {
+    if (sel compare.equal)  { ret vk.COMPARE_OP_EQUAL; }
+    if (sel compare.always) { ret vk.COMPARE_OP_ALWAYS; }
+    if (sel compare.never)  { ret vk.COMPARE_OP_NEVER; }
+    val nearer:   bool = sel compare.nearer || sel compare.nearer_or_equal;
+    val or_equal: bool = sel compare.nearer_or_equal || sel compare.farther_or_equal;
+    # a larger stored value is nearer under a reversed convention
+    var less: bool = nearer;
+    if (sel depth.reversed) { less = !nearer; }
+    if (less) {
+        if (or_equal) { ret vk.COMPARE_OP_LESS_OR_EQUAL; }
+        ret vk.COMPARE_OP_LESS;
     }
-    if (equal) { ret vk.COMPARE_OP_LESS_OR_EQUAL; }
-    ret vk.COMPARE_OP_LESS;
+    if (or_equal) { ret vk.COMPARE_OP_GREATER_OR_EQUAL; }
+    ret vk.COMPARE_OP_GREATER;
 }
 
 # Bind the pipeline and set the viewport and scissor for the current extent.
@@ -1066,6 +1125,37 @@ test vertex_attributes__all_or_nothing {
     ret 0;
 }
 
+test blend_refused_at__names_the_attachment_that_cannot_blend {
+    # An albedo target beside an rgba32_float data target, on a device that
+    # renders to the float format but cannot blend it.
+    var features: [2]u32;
+    features[0] = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    features[1] = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+
+    val opaque: opt[usize] = blend_refused_at(BlendMode.opaque{}, ?features[0], 2);
+    if (!sel opaque.none) { ret 1; }
+    val alpha: opt[usize] = blend_refused_at(BlendMode.source_alpha{}, ?features[0], 2);
+    if (!sel alpha.some) { ret 2; }
+    if (alpha.some != 1) { ret 3; }
+    val additive: opt[usize] = blend_refused_at(BlendMode.additive{}, ?features[0], 2);
+    if (!sel additive.some) { ret 4; }
+    # the blendable attachment alone is fine
+    val first: opt[usize] = blend_refused_at(BlendMode.premultiplied{}, ?features[0], 1);
+    if (!sel first.none) { ret 5; }
+    ret 0;
+}
+
+test attachment_count__at_least_one_at_most_four {
+    var k: PassCompatibility;
+    k.color_count = 0;
+    if (attachment_count(?k) != 1) { ret 1; }
+    k.color_count = 3;
+    if (attachment_count(?k) != 3) { ret 2; }
+    k.color_count = 9;
+    if (attachment_count(?k) != MAX_COLOR_ATTACHMENTS) { ret 3; }
+    ret 0;
+}
+
 test blend_attachment__factors_per_mode {
     val opaque: vk.PipelineColorBlendAttachmentState = blend_attachment(BlendMode.opaque{});
     if (opaque.blendEnable != vk.FALSE
@@ -1202,5 +1292,47 @@ test sampler_binding__lands_on_samplers {
         if (l.kinds[sampler_binding(i)::usize] != BINDING_SAMPLER) { ret 5; }
         i = i + 1;
     }
+    ret 0;
+}
+
+#[testing]
+fun compare_is(depth: DepthConvention, compare: DepthCompare, expected: i32) bool {
+    ret depth_compare_op(depth, compare) == expected;
+}
+
+test depth_compare_op__order_follows_convention {
+    val fwd: DepthConvention = DepthConvention.forward{};
+    val rev: DepthConvention = DepthConvention.reversed{};
+    if (!compare_is(fwd, DepthCompare.nearer{}, vk.COMPARE_OP_LESS))                       { ret 1; }
+    if (!compare_is(fwd, DepthCompare.nearer_or_equal{}, vk.COMPARE_OP_LESS_OR_EQUAL))     { ret 2; }
+    if (!compare_is(fwd, DepthCompare.farther_or_equal{}, vk.COMPARE_OP_GREATER_OR_EQUAL)) { ret 3; }
+    if (!compare_is(fwd, DepthCompare.farther{}, vk.COMPARE_OP_GREATER))                   { ret 4; }
+    # a reversed buffer stores nearer as larger, so each ordered compare swaps
+    if (!compare_is(rev, DepthCompare.nearer{}, vk.COMPARE_OP_GREATER))                   { ret 5; }
+    if (!compare_is(rev, DepthCompare.nearer_or_equal{}, vk.COMPARE_OP_GREATER_OR_EQUAL)) { ret 6; }
+    if (!compare_is(rev, DepthCompare.farther_or_equal{}, vk.COMPARE_OP_LESS_OR_EQUAL))   { ret 7; }
+    if (!compare_is(rev, DepthCompare.farther{}, vk.COMPARE_OP_LESS))                     { ret 8; }
+    ret 0;
+}
+
+test depth_compare_op__unordered_ignore_convention {
+    val fwd: DepthConvention = DepthConvention.forward{};
+    val rev: DepthConvention = DepthConvention.reversed{};
+    if (!compare_is(fwd, DepthCompare.equal{}, vk.COMPARE_OP_EQUAL))   { ret 1; }
+    if (!compare_is(rev, DepthCompare.equal{}, vk.COMPARE_OP_EQUAL))   { ret 2; }
+    if (!compare_is(fwd, DepthCompare.always{}, vk.COMPARE_OP_ALWAYS)) { ret 3; }
+    if (!compare_is(rev, DepthCompare.always{}, vk.COMPARE_OP_ALWAYS)) { ret 4; }
+    if (!compare_is(fwd, DepthCompare.never{}, vk.COMPARE_OP_NEVER))   { ret 5; }
+    if (!compare_is(rev, DepthCompare.never{}, vk.COMPARE_OP_NEVER))   { ret 6; }
+    ret 0;
+}
+
+test pipeline_desc__builders_test_nearer {
+    val d3: PipelineDesc = pipeline_desc_3d();
+    if (!d3.depth || !d3.depth_write) { ret 1; }
+    if (!sel d3.depth_compare.nearer) { ret 2; }
+    val d2: PipelineDesc = pipeline_desc_2d();
+    if (d2.depth || d2.depth_write)   { ret 3; }
+    if (!sel d2.depth_compare.nearer) { ret 4; }
     ret 0;
 }
