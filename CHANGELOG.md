@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-03
+
+### Added
+- A pass may draw into a target's leading colour attachments alone. `PassDesc.colors` names how many, from the first, and the rest stay out of the pass in the layout their last pass left, so it may sample them. A target builds one clearing and one loading render pass, one framebuffer and one compatibility key per leading run (#344).
+- `PipelineDesc` gains `depth_write` and `depth_equal`, so a pipeline can test depth without writing it, and pass at equal depth for a far-plane sky (#344).
+- `RenderFormat.rgba32_float` for G-buffer and distance targets. It is not required to filter linearly, and `renderer_readback_target` refuses it with `readback_format` (#344).
+
+### Changed
+- A `PassDesc` or `PipelineDesc` built as a literal sets the new fields. The builders (`pass_scene`, `pass_overlay`, `pass_world`, `pipeline_desc_3d`, `pipeline_desc_2d`) fill them with the old behaviour (#344).
+- Dependencies are selected by release instead of following their dev branches: std `^10.5.0`, glfw `^0.12.0`, audio `^0.12.0`, image `^0.9.0`, font `^0.11.0`, vk `^0.9.0`, gltf `^0.9.0`, shader `^0.7.0` and blit `^0.14.1`.
+
+### Fixed
+- Deleting a mesh that was never made, or one already deleted, no longer uncounts a live one, so `renderer_dnit` no longer passes while a real mesh is still live (#344).
+
 ## [0.51.0] - 2026-12-01
 
 ### Added
