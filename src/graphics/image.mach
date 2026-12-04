@@ -101,16 +101,28 @@ pub fun image_bytes(width: u32, height: u32) usize {
 
 # Bytes occupied by one texel of an image format boom can read back.
 #
+# This is the one table of raw layouts: every colour format a texture, target or
+# surface can hold has an entry, and render_format_bytes is held to it by test.
 # None means the raw layout is not part of the readback contract. Depth and
 # compressed formats are deliberately absent: copying them into a tightly
 # packed colour buffer needs more than a byte count.
 pub fun image_format_bytes(format: i32) opt[usize] {
+    if (format == vk.FORMAT_R32G32B32A32_SFLOAT) { ret opt[usize].some{16}; }
     if (format == vk.FORMAT_R16G16B16A16_SFLOAT) { ret opt[usize].some{8}; }
-    if (format == vk.FORMAT_R8G8B8A8_SRGB || format == vk.FORMAT_R8G8B8A8_UNORM
-        || format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM) {
+    if (image_format_rgba8(format)
+        || format == vk.FORMAT_A2B10G10R10_UNORM_PACK32 || format == vk.FORMAT_A2R10G10B10_UNORM_PACK32) {
         ret opt[usize].some{4};
     }
     ret opt[usize].none{};
+}
+
+# Whether a format holds four eight-bit channels, in RGBA or BGRA order.
+#
+# Four bytes a texel is not enough to say so: a 10-bit surface packs its texels
+# into four bytes too, and reading those as eight-bit channels scrambles them.
+pub fun image_format_rgba8(format: i32) bool {
+    ret format == vk.FORMAT_R8G8B8A8_SRGB || format == vk.FORMAT_R8G8B8A8_UNORM
+        || format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM;
 }
 
 # The tightly packed raw byte size of an image, or none for an unsupported
@@ -874,6 +886,21 @@ test raw_bytes__follow_format {
     i.format = vk.FORMAT_D32_SFLOAT;
     val depth: opt[usize] = image_raw_bytes(?i);
     if (!sel depth.none) { ret 3; }
+    i.format = vk.FORMAT_R32G32B32A32_SFLOAT;
+    if (!raw_bytes_are(?i, 96)) { ret 4; }
+    i.format = vk.FORMAT_A2B10G10R10_UNORM_PACK32;
+    if (!raw_bytes_are(?i, 24)) { ret 5; }
+    i.format = vk.FORMAT_A2R10G10B10_UNORM_PACK32;
+    if (!raw_bytes_are(?i, 24)) { ret 6; }
+    ret 0;
+}
+
+test format_rgba8__only_eight_bit_channels {
+    if (!image_format_rgba8(vk.FORMAT_R8G8B8A8_SRGB))  { ret 1; }
+    if (!image_format_rgba8(vk.FORMAT_B8G8R8A8_UNORM)) { ret 2; }
+    # a 10-bit pack is four bytes a texel without being eight-bit channels
+    if (image_format_rgba8(vk.FORMAT_A2B10G10R10_UNORM_PACK32)) { ret 3; }
+    if (image_format_rgba8(vk.FORMAT_R16G16B16A16_SFLOAT))      { ret 4; }
     ret 0;
 }
 

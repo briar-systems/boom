@@ -15,6 +15,7 @@
 # pipeline on every window resize. Declaring them dynamic costs one command per
 # frame and makes a resize touch only the swapchain.
 
+use boom.graphics.depth.DepthCompare;
 use boom.graphics.depth.DepthConvention;
 use boom.graphics.error.Error;
 use boom.graphics.error.PipelineError;
@@ -219,7 +220,7 @@ pub tag BlendMode: u8 {
 # cull:                Back-face culling. Off for 2D, where quads may be wound either way.
 # depth:               Depth test. Off for overlays drawn in submission order.
 # depth_write:         Whether passing fragments write to the depth buffer. Ignored when depth is false.
-# depth_equal:         Whether fragments at equal depth pass the depth test (useful for far-plane sky passes).
+# depth_compare:       Which fragments pass the depth test, by depth order. Ignored when depth is false.
 # depth_bias:          Whether rasterized depth is offset before depth testing and fragment shading.
 # depth_bias_constant: Constant depth offset in implementation-dependent depth units.
 # depth_bias_clamp:    Maximum absolute depth offset. Zero leaves the offset unclamped.
@@ -230,7 +231,7 @@ pub rec PipelineDesc {
     cull:                bool;
     depth:               bool;
     depth_write:         bool;
-    depth_equal:         bool;
+    depth_compare:       DepthCompare;
     depth_bias:          bool;
     depth_bias_constant: f32;
     depth_bias_clamp:    f32;
@@ -245,7 +246,7 @@ pub fun pipeline_desc_3d() PipelineDesc {
     d.cull                = true;
     d.depth               = true;
     d.depth_write         = true;
-    d.depth_equal         = false;
+    d.depth_compare       = DepthCompare.nearer{};
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -261,7 +262,7 @@ pub fun pipeline_desc_2d() PipelineDesc {
     d.cull                = false;
     d.depth               = false;
     d.depth_write         = false;
-    d.depth_equal         = false;
+    d.depth_compare       = DepthCompare.nearer{};
     d.depth_bias          = false;
     d.depth_bias_constant = 0.0;
     d.depth_bias_clamp    = 0.0;
@@ -862,7 +863,7 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
         ds.depthTestEnable = vk.TRUE;
         if (d.depth_write) { ds.depthWriteEnable = vk.TRUE; }
     }
-    ds.depthCompareOp        = depth_compare_op(depth, d.depth_equal);
+    ds.depthCompareOp        = depth_compare_op(depth, d.depth_compare);
     ds.depthBoundsTestEnable = vk.FALSE;
     ds.stencilTestEnable     = vk.FALSE;
     ds.minDepthBounds        = 0.0;
@@ -942,13 +943,26 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
     ret err[Error].ok{};
 }
 
-fun depth_compare_op(depth: DepthConvention, equal: bool) i32 {
-    if (sel depth.reversed) {
-        if (equal) { ret vk.COMPARE_OP_GREATER_OR_EQUAL; }
-        ret vk.COMPARE_OP_GREATER;
+# The comparison operator for a depth order under a convention.
+#
+# A reversed buffer stores nearer fragments as larger values, so every ordered
+# compare swaps its operator there. equal, always and never do not depend on
+# the order.
+fun depth_compare_op(depth: DepthConvention, compare: DepthCompare) i32 {
+    if (sel compare.equal)  { ret vk.COMPARE_OP_EQUAL; }
+    if (sel compare.always) { ret vk.COMPARE_OP_ALWAYS; }
+    if (sel compare.never)  { ret vk.COMPARE_OP_NEVER; }
+    val nearer:   bool = sel compare.nearer || sel compare.nearer_or_equal;
+    val or_equal: bool = sel compare.nearer_or_equal || sel compare.farther_or_equal;
+    # a larger stored value is nearer under a reversed convention
+    var less: bool = nearer;
+    if (sel depth.reversed) { less = !nearer; }
+    if (less) {
+        if (or_equal) { ret vk.COMPARE_OP_LESS_OR_EQUAL; }
+        ret vk.COMPARE_OP_LESS;
     }
-    if (equal) { ret vk.COMPARE_OP_LESS_OR_EQUAL; }
-    ret vk.COMPARE_OP_LESS;
+    if (or_equal) { ret vk.COMPARE_OP_GREATER_OR_EQUAL; }
+    ret vk.COMPARE_OP_GREATER;
 }
 
 # Bind the pipeline and set the viewport and scissor for the current extent.
@@ -1278,5 +1292,47 @@ test sampler_binding__lands_on_samplers {
         if (l.kinds[sampler_binding(i)::usize] != BINDING_SAMPLER) { ret 5; }
         i = i + 1;
     }
+    ret 0;
+}
+
+#[testing]
+fun compare_is(depth: DepthConvention, compare: DepthCompare, expected: i32) bool {
+    ret depth_compare_op(depth, compare) == expected;
+}
+
+test depth_compare_op__order_follows_convention {
+    val fwd: DepthConvention = DepthConvention.forward{};
+    val rev: DepthConvention = DepthConvention.reversed{};
+    if (!compare_is(fwd, DepthCompare.nearer{}, vk.COMPARE_OP_LESS))                       { ret 1; }
+    if (!compare_is(fwd, DepthCompare.nearer_or_equal{}, vk.COMPARE_OP_LESS_OR_EQUAL))     { ret 2; }
+    if (!compare_is(fwd, DepthCompare.farther_or_equal{}, vk.COMPARE_OP_GREATER_OR_EQUAL)) { ret 3; }
+    if (!compare_is(fwd, DepthCompare.farther{}, vk.COMPARE_OP_GREATER))                   { ret 4; }
+    # a reversed buffer stores nearer as larger, so each ordered compare swaps
+    if (!compare_is(rev, DepthCompare.nearer{}, vk.COMPARE_OP_GREATER))                   { ret 5; }
+    if (!compare_is(rev, DepthCompare.nearer_or_equal{}, vk.COMPARE_OP_GREATER_OR_EQUAL)) { ret 6; }
+    if (!compare_is(rev, DepthCompare.farther_or_equal{}, vk.COMPARE_OP_LESS_OR_EQUAL))   { ret 7; }
+    if (!compare_is(rev, DepthCompare.farther{}, vk.COMPARE_OP_LESS))                     { ret 8; }
+    ret 0;
+}
+
+test depth_compare_op__unordered_ignore_convention {
+    val fwd: DepthConvention = DepthConvention.forward{};
+    val rev: DepthConvention = DepthConvention.reversed{};
+    if (!compare_is(fwd, DepthCompare.equal{}, vk.COMPARE_OP_EQUAL))   { ret 1; }
+    if (!compare_is(rev, DepthCompare.equal{}, vk.COMPARE_OP_EQUAL))   { ret 2; }
+    if (!compare_is(fwd, DepthCompare.always{}, vk.COMPARE_OP_ALWAYS)) { ret 3; }
+    if (!compare_is(rev, DepthCompare.always{}, vk.COMPARE_OP_ALWAYS)) { ret 4; }
+    if (!compare_is(fwd, DepthCompare.never{}, vk.COMPARE_OP_NEVER))   { ret 5; }
+    if (!compare_is(rev, DepthCompare.never{}, vk.COMPARE_OP_NEVER))   { ret 6; }
+    ret 0;
+}
+
+test pipeline_desc__builders_test_nearer {
+    val d3: PipelineDesc = pipeline_desc_3d();
+    if (!d3.depth || !d3.depth_write) { ret 1; }
+    if (!sel d3.depth_compare.nearer) { ret 2; }
+    val d2: PipelineDesc = pipeline_desc_2d();
+    if (d2.depth || d2.depth_write)   { ret 3; }
+    if (!sel d2.depth_compare.nearer) { ret 4; }
     ret 0;
 }
