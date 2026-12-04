@@ -31,6 +31,7 @@ use boom.graphics.image.ImageUsage;
 use boom.graphics.image.depth_attachment_init;
 use boom.graphics.image.depth_attachment_release;
 use boom.graphics.image.image_format_bytes;
+use boom.graphics.image.image_format_rgba8;
 use boom.graphics.image.image_init;
 use boom.graphics.image.image_raw_bytes;
 use boom.graphics.image.image_read;
@@ -426,9 +427,10 @@ pub fun render_target_raw_bytes_at(t: *RenderTarget, i: usize) opt[usize] {
 
 # copy the target's rendered pixels back to host memory, as tightly packed RGBA8
 #
-# The bytes are in the first colour attachment's four-byte format. A surface
-# target may be B8G8R8A8 or R8G8B8A8; render_target_bgra reports which. Wider
-# formats are refused here and read with render_target_read_raw_at instead.
+# The bytes are in the first colour attachment's eight-bit format. A surface
+# target may be B8G8R8A8 or R8G8B8A8; render_target_bgra reports which. Every
+# other format, a 10-bit surface's included, is refused here and read with
+# render_target_read_raw_at instead.
 #
 # A DEBUGGING AND TOOLING FACILITY, NOT A FRAME OPERATION. The read drains the
 # device before it copies, so everything the GPU has been given retires first
@@ -454,17 +456,24 @@ pub fun render_target_read(d: *Device, t: *RenderTarget, out: *u8, len: usize) e
     if (!t.ready) {
         ret err[Error].err{Error.image{ImageError.not_created{}}};
     }
-    val texel: opt[usize] = image_format_bytes(t.colors[0].image.format);
-    if (sel texel.none)  { ret err[Error].err{Error.target{TargetError.readback_format{}}}; }
-    if (texel.some != 4) { ret err[Error].err{Error.target{TargetError.readback_format{}}}; }
+    if (!image_format_rgba8(t.colors[0].image.format)) {
+        ret err[Error].err{Error.target{TargetError.readback_format{}}};
+    }
     ret image_read(?t.colors[0].image, d.vk, d.pool, out, len);
 }
 
 # Copy one attachment back in its native packed format.
 #
-# RGBA8 attachments occupy four bytes per texel. RENDER_RGBA16_FLOAT occupies
-# eight bytes per texel as four IEEE 754 half-floats. Query the required size
-# with render_target_raw_bytes_at before allocating the destination.
+# The bytes are the attachment's texels as the GPU stores them:
+# rgba8_srgb, rgba8_unorm and an eight-bit surface occupy four bytes per texel,
+# one per channel, in the order render_target_bgra reports for a surface.
+# A 10-bit surface occupies four bytes per texel as one little-endian u32 with
+# two bits of alpha above three 10-bit channels, red lowest for A2B10G10R10 and
+# blue lowest for A2R10G10B10.
+# rgba16_float occupies eight bytes per texel as four IEEE 754 half-floats.
+# rgba32_float occupies sixteen bytes per texel as four IEEE 754 floats.
+# Query the required size with render_target_raw_bytes_at before allocating the
+# destination.
 #
 # Carries the stall and the last-submitted-frame contract render_target_read
 # describes, which govern every readback rather than that one entry point.
@@ -612,5 +621,36 @@ test render_target_read__refused_before_drain {
     val raw: opt[usize] = render_target_raw_bytes_at(?t, 0);
     if (!sel raw.some)  { ret 6; }
     if (raw.some != 32) { ret 7; }
+
+    # a 10-bit surface is four bytes a texel without being eight-bit channels
+    t.formats[0]             = RenderFormat.surface{};
+    t.colors[0].image.format = vk.FORMAT_A2B10G10R10_UNORM_PACK32;
+    if (!refused(render_target_read(?d, ?t, ?out[0], 16))) { ret 8; }
+    val packed: opt[usize] = render_target_raw_bytes_at(?t, 0);
+    if (!sel packed.some)  { ret 9; }
+    if (packed.some != 16) { ret 10; }
+
+    t.formats[0]             = RenderFormat.rgba32_float{};
+    t.colors[0].image.format = vk.FORMAT_R32G32B32A32_SFLOAT;
+    val wide: opt[usize] = render_target_raw_bytes_at(?t, 0);
+    if (!sel wide.some)  { ret 11; }
+    if (wide.some != 64) { ret 12; }
+    ret 0;
+}
+
+#[testing]
+fun format_bytes_agree(format: RenderFormat) bool {
+    # an explicit format resolves without the device, which only a surface needs
+    val raw: opt[usize] = image_format_bytes(render_vk_format(nil, format));
+    ret sel raw.some && raw.some == render_format_bytes(format);
+}
+
+# the public size and the readback size are two tables of one fact, so a format
+# added to one and not the other is caught here rather than by a refused read
+test render_format_bytes__agree_with_readback {
+    if (!format_bytes_agree(RenderFormat.rgba8_srgb{}))   { ret 1; }
+    if (!format_bytes_agree(RenderFormat.rgba8_unorm{}))  { ret 2; }
+    if (!format_bytes_agree(RenderFormat.rgba16_float{})) { ret 3; }
+    if (!format_bytes_agree(RenderFormat.rgba32_float{})) { ret 4; }
     ret 0;
 }
