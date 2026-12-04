@@ -30,6 +30,7 @@ use boom.graphics.image.DepthAttachment;
 use boom.graphics.image.ImageUsage;
 use boom.graphics.image.depth_attachment_init;
 use boom.graphics.image.depth_attachment_release;
+use boom.graphics.image.format_features;
 use boom.graphics.image.image_format_bytes;
 use boom.graphics.image.image_format_rgba8;
 use boom.graphics.image.image_init;
@@ -68,7 +69,10 @@ use vk.lib.vk;
 # rgba8_srgb:   eight-bit colour with an sRGB transfer
 # rgba8_unorm:  eight-bit data read as stored
 # rgba16_float: half-float channels that keep values above one
-# rgba32_float: full-precision float channels for G-buffer and depth/distance data
+# rgba32_float: full-precision float channels for G-buffer and depth/distance data.
+#               Most devices cannot filter or blend it: a linear binding of it
+#               is refused with MaterialError.unfilterable or a dropped draw, a
+#               blending pipeline into it with PipelineError.blend_unsupported
 pub tag RenderFormat: u8 {
     surface;
     rgba8_srgb;
@@ -125,19 +129,18 @@ fun render_vk_format(d: *Device, format: RenderFormat) i32 {
     ret d.vk.color_format;
 }
 
+# What every target attachment needs: drawn to, sampled, uploaded to and read
+# back. Filtering and blending are optional for some formats, so they are
+# checked where a binding or a pipeline asks for them, not here.
+pub val TARGET_FEATURES: u32 = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+    | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+    | vk.FORMAT_FEATURE_TRANSFER_DST_BIT
+    | vk.FORMAT_FEATURE_TRANSFER_SRC_BIT;
+
 # Whether optimal-tiling images of this format support every operation a target
-# exposes: drawing, sampling, filtered sampling, upload and readback.
+# always exposes.
 fun render_format_supported(d: *Device, format: i32) bool {
-    var props: vk.FormatProperties;
-    vk.vkGetPhysicalDeviceFormatProperties(d.vk.physical, format, ?props);
-    var need: u32 = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
-        | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT
-        | vk.FORMAT_FEATURE_TRANSFER_DST_BIT
-        | vk.FORMAT_FEATURE_TRANSFER_SRC_BIT;
-    if (format != vk.FORMAT_R32G32B32A32_SFLOAT) {
-        need = need | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    }
-    ret (props.optimalTilingFeatures & need) == need;
+    ret (format_features(d.vk, format) & TARGET_FEATURES) == TARGET_FEATURES;
 }
 
 # an opaque handle to an offscreen render target

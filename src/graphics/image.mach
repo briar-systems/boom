@@ -52,20 +52,42 @@ pub val RGBA_BYTES: usize = 4;
 
 # A device image, its memory, and its view.
 # ---
-# handle: The image object.
-# memory: Memory allocated for this image alone.
-# view:   The view a descriptor binds; created here and destroyed here.
-# width:  Width in pixels.
-# height: Height in pixels.
-# ready:  Whether creation completed.
+# handle:   The image object.
+# memory:   Memory allocated for this image alone.
+# view:     The view a descriptor binds; created here and destroyed here.
+# width:    Width in pixels.
+# height:   Height in pixels.
+# format:   The Vulkan format.
+# features: What the device supports for the format in optimal tiling, read once
+#           at creation, so a binding that needs a feature (linear filtering)
+#           can be refused rather than handed to the driver.
+# ready:    Whether creation completed.
 pub rec Image {
-    handle: vk.Image;
-    memory: vk.DeviceMemory;
-    view:   vk.ImageView;
-    width:  u32;
-    height: u32;
-    format: i32;
-    ready:  bool;
+    handle:   vk.Image;
+    memory:   vk.DeviceMemory;
+    view:     vk.ImageView;
+    width:    u32;
+    height:   u32;
+    format:   i32;
+    features: u32;
+    ready:    bool;
+}
+
+# What the device supports for a format in optimal tiling, the tiling every boom
+# image is made in.
+#
+# Optional features (linear filtering and blending of 32-bit float formats are
+# the ones boom meets) differ between devices, so a format being creatable says
+# nothing about them.
+pub fun format_features(v: *Vk, format: i32) u32 {
+    var props: vk.FormatProperties;
+    vk.vkGetPhysicalDeviceFormatProperties(v.physical, format, ?props);
+    ret props.optimalTilingFeatures;
+}
+
+# Whether an image may be sampled with linear filtering.
+pub fun image_filterable(i: *Image) bool {
+    ret (i.features & vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
 }
 
 # The size in bytes of an RGBA image of the given dimensions.
@@ -181,16 +203,18 @@ pub fun image_usage_bits(u: ImageUsage) u32 {
 # attachment of the same format. Neither is expressible in terms of the other,
 # so the primitive takes the format both arrive at.
 pub fun image_init(i: *Image, v: *Vk, width: u32, height: u32, format: i32, usage: ImageUsage) err[Error] {
-    i.handle = nil;
-    i.memory = nil;
-    i.view   = nil;
-    i.format = format;
-    i.ready  = false;
+    i.handle   = nil;
+    i.memory   = nil;
+    i.view     = nil;
+    i.format   = format;
+    i.features = 0;
+    i.ready    = false;
 
     if (!v.ready) { ret err[Error].err{Error.uninitialized{Stage.device{}}}; }
     if (width == 0 || height == 0) {
         ret err[Error].err{Error.image{ImageError.empty{}}};
     }
+    i.features = format_features(v, format);
 
     var ci: vk.ImageCreateInfo;
     ci.sType         = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO;
