@@ -164,6 +164,7 @@ use boom.graphics.material.TextureFilter;
 use boom.graphics.material.material_add_texture;
 use boom.graphics.material.material_add_texture_filtered;
 use boom.graphics.material.material_texture;
+use boom.graphics.material.texture_filter_allowed;
 use boom.graphics.memory.MemoryBudget;
 use boom.graphics.mesh.Mesh;
 use boom.graphics.mesh.mesh_bounds_of;
@@ -2544,6 +2545,13 @@ fun bind_screen(p: *Pass, program: Program, sh: opt[*Shader], mat: opt[*Material
 
     # No tint block: the colour is per vertex. Passing 0 for its size is what
     # tells the descriptor layer binding 2 is not part of this draw.
+    # A linear read of a format the device cannot filter is undefined, so the
+    # run is refused and counted rather than drawn with whatever the driver
+    # makes of it.
+    if (!batch_filter_allowed(mat, tex, filt)) {
+        r.dropped = r.dropped + 1;
+        ret false;
+    }
     var views2d:    [4]vk.ImageView;
     var samplers2d: [4]vk.Sampler;
     fill_views_batch(r, ?views2d[0], mat, tex);
@@ -2762,6 +2770,25 @@ fun fill_samplers_batch(r: *Renderer, out: *vk.Sampler, mat: opt[*Material], fil
     if (sel filter.none) { ret; }
     out[0] = r.nearest;
     if (sel filter.some.linear) { out[0] = r.linear; }
+}
+
+# Whether a batched run's stated filter may read the texture at binding 1.
+#
+# A material's linear bindings were checked when they were added, but a run
+# states its filter per draw, so the texture that filter lands on is checked
+# here: the run's own texture, or the material's first when the run named none
+# (see fill_views_batch). The white texel is an 8-bit format every device
+# filters.
+# ---
+# mat:    the material bound on the pass, if any
+# tex:    the run's own texture, if it named one
+# filter: the filter the run's draws stated, if they stated one
+fun batch_filter_allowed(mat: opt[*Material], tex: opt[*Texture], filter: opt[TextureFilter]) bool {
+    if (sel filter.none)             { ret true; }
+    if (sel tex.some)                { ret texture_filter_allowed(tex.some, filter.some); }
+    if (sel mat.none)                { ret true; }
+    if (mat.some.texture_count == 0) { ret true; }
+    ret texture_filter_allowed(mat.some.textures[0].texture, filter.some);
 }
 
 # write the descriptors shared by every shaded 3D surface
@@ -4054,7 +4081,8 @@ test fill_samplers_batch__stated_filter_owns_binding_1 {
 
     # an unstated filter leaves binding 1 to the material, as every sprite had it
     var sheet: Texture;
-    var mat:   Material;
+    sheet.image.features = vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    var mat: Material;
     mat.base_color    = vec4(1.0, 1.0, 1.0, 1.0);
     mat.texture_count = 0;
     val added: err[MaterialError] = material_add_texture_filtered(?mat, "albedo", ?sheet,
@@ -4069,6 +4097,37 @@ test fill_samplers_batch__stated_filter_owns_binding_1 {
     fill_samplers_batch(?r, ?out[0], opt[*Material].some{?mat},
         opt[TextureFilter].some{TextureFilter.nearest{}});
     if (out[0] != r.nearest) { ret 7; }
+    ret 0;
+}
+
+test batch_filter_allowed__checks_the_texture_at_binding_1 {
+    # An rgba32_float target is the case: most devices sample it but cannot
+    # filter it, so a run that states linear on it has to be refused.
+    var smooth: Texture;
+    var flat:   Texture;
+    smooth.image.features = vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    flat.image.features   = vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    val none:     opt[*Material]     = opt[*Material].none{};
+    val linear:   opt[TextureFilter] = opt[TextureFilter].some{TextureFilter.linear{}};
+    val nearest:  opt[TextureFilter] = opt[TextureFilter].some{TextureFilter.nearest{}};
+    val unstated: opt[TextureFilter] = opt[TextureFilter].none{};
+
+    if (!batch_filter_allowed(none, opt[*Texture].some{?smooth}, linear)) { ret 1; }
+    if (batch_filter_allowed(none, opt[*Texture].some{?flat}, linear))    { ret 2; }
+    if (!batch_filter_allowed(none, opt[*Texture].some{?flat}, nearest))  { ret 3; }
+    if (!batch_filter_allowed(none, opt[*Texture].some{?flat}, unstated)) { ret 4; }
+    # the white texel
+    if (!batch_filter_allowed(none, opt[*Texture].none{}, linear)) { ret 5; }
+
+    # an untextured run reads the material's first texture at binding 1
+    var mat: Material;
+    mat.base_color    = vec4(1.0, 1.0, 1.0, 1.0);
+    mat.texture_count = 0;
+    val added: err[MaterialError] = material_add_texture(?mat, "albedo", ?flat);
+    if (!sel added.ok) { ret 6; }
+    val bound: opt[*Material] = opt[*Material].some{?mat};
+    if (batch_filter_allowed(bound, opt[*Texture].none{}, linear))         { ret 7; }
+    if (!batch_filter_allowed(bound, opt[*Texture].some{?smooth}, linear)) { ret 8; }
     ret 0;
 }
 

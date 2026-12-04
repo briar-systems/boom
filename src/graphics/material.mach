@@ -18,10 +18,12 @@
 # map is the obvious next step, and it is the pipeline's binding list that
 # has to grow for it, not this record.
 
+use boom.graphics.image.image_filterable;
 use boom.graphics.texture.Texture;
 use boom.math.vec.Vec4;
 use boom.math.vec.vec4;
 use std.types.bool.bool;
+use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
 use std.types.string.str;
@@ -39,15 +41,28 @@ pub tag TextureFilter: u8 {
     linear;
 }
 
+# Whether a texture may be sampled with a filter.
+#
+# Point sampling is required of every sampled format. Linear filtering is not:
+# a 32-bit float target may lack it, and sampling such an image linearly is
+# undefined. This is the one rule every binding of a texture goes through.
+pub fun texture_filter_allowed(t: *Texture, filter: TextureFilter) bool {
+    if (sel filter.nearest) { ret true; }
+    ret image_filterable(?t.image);
+}
+
 # why a texture binding was refused
 # ---
-# full: the material already holds MAX_TEXTURES bindings
+# full:         the material already holds MAX_TEXTURES bindings
+# unfilterable: a linear binding of a texture whose format the device cannot filter
 pub tag MaterialError: u8 {
     full;
+    unfilterable;
 }
 
 # a one-line description of a material failure
 pub fun material_error_message(e: MaterialError) str {
+    if (sel e.unfilterable) { ret "the device cannot filter the texture's format linearly"; }
     ret "the material already holds MAX_TEXTURES texture bindings";
 }
 
@@ -108,10 +123,15 @@ pub fun material_add_texture(m: *Material, name: str, texture: *Texture) err[Mat
 #
 # Filtering belongs to a binding rather than an image: the same rendered target
 # may be inspected with nearest sampling and composited with linear sampling.
+# A linear binding is refused when the device cannot filter the texture's
+# format, which of boom's formats only rgba32_float can lack.
 pub fun material_add_texture_filtered(m: *Material, name: str, texture: *Texture,
     filter: TextureFilter) err[MaterialError] {
     if (m.texture_count >= MAX_TEXTURES) {
         ret err[MaterialError].err{MaterialError.full{}};
+    }
+    if (!texture_filter_allowed(texture, filter)) {
+        ret err[MaterialError].err{MaterialError.unfilterable{}};
     }
     m.textures[m.texture_count] = MaterialTexture{name: name, texture: texture, filter: filter};
     m.texture_count             = m.texture_count + 1;
@@ -160,6 +180,8 @@ pub fun material_texture_named(m: *Material, name: str) opt[*Texture] {
     ret opt[*Texture].none{};
 }
 
+use vk.lib.vk;
+
 # whether a binding was accepted
 #[testing]
 fun bound(r: err[MaterialError]) bool {
@@ -186,6 +208,22 @@ test material_add_texture__refuses_past_max {
     if (!sel over.err)                   { ret 3; }
     if (!sel over.err.full)              { ret 4; }
     if (m.texture_count != MAX_TEXTURES) { ret 5; }
+    ret 0;
+}
+
+test material_add_texture_filtered__refuses_linear_on_unfilterable {
+    # rgba32_float on a device that samples it but cannot filter it
+    var flat: Texture;
+    flat.image.features = vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    var m:      Material           = material();
+    val linear: err[MaterialError] = material_add_texture_filtered(?m, "data", ?flat, TextureFilter.linear{});
+    if (!sel linear.err)              { ret 1; }
+    if (!sel linear.err.unfilterable) { ret 2; }
+    if (m.texture_count != 0)         { ret 3; }
+    # point sampling is always allowed, and a filterable image takes linear
+    if (!bound(material_add_texture_filtered(?m, "data", ?flat, TextureFilter.nearest{}))) { ret 4; }
+    flat.image.features = flat.image.features | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (!bound(material_add_texture_filtered(?m, "data", ?flat, TextureFilter.linear{}))) { ret 5; }
     ret 0;
 }
 

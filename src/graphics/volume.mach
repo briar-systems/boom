@@ -29,6 +29,7 @@ use boom.graphics.error.ImageError;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
+use boom.graphics.image.format_features;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
 use boom.graphics.vk.Vk;
@@ -41,7 +42,12 @@ use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
 
-# What a volume's texels hold, each a format the hardware filters and stores.
+# What a volume's texels hold.
+#
+# A volume is stored to and read filtered, which every device supports for
+# rgba8 and the half float formats. rgba32f is filtered by most desktop devices
+# but not required to be, so volume_alloc asks the device and refuses a format
+# it cannot use rather than leaving the read undefined.
 #
 # rgba16f: four half floats, a simulation's derived fields
 # rg16f:   two half floats
@@ -63,6 +69,18 @@ pub fun volume_vk_format(f: VolumeFormat) i32 {
     if (sel f.rgba8)   { ret vk.FORMAT_R8G8B8A8_UNORM; }
     if (sel f.rgba32f) { ret vk.FORMAT_R32G32B32A32_SFLOAT; }
     ret vk.FORMAT_R16G16B16A16_SFLOAT;
+}
+
+# What a volume's format has to support: it is cleared and uploaded to, stored
+# to by compute, and sampled through a linear sampler.
+pub val VOLUME_FEATURES: u32 = vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+    | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+    | vk.FORMAT_FEATURE_STORAGE_IMAGE_BIT
+    | vk.FORMAT_FEATURE_TRANSFER_DST_BIT;
+
+# Whether a format with these optimal-tiling features can hold a volume.
+pub fun volume_supported(features: u32) bool {
+    ret (features & VOLUME_FEATURES) == VOLUME_FEATURES;
 }
 
 # Which of a volume's axes repeat past their edges, the rest clamping.
@@ -128,6 +146,9 @@ pub fun volume_alloc(d: *Device, width: u32, height: u32, depth: u32, format: Vo
     if (d == nil || !d.ready)                    { ret res[Volume, Error].err{Error.uninitialized{Stage.device{}}}; }
     if (width == 0 || height == 0 || depth == 0) { ret res[Volume, Error].err{Error.image{ImageError.empty{}}}; }
     val v: *Vk = d.vk;
+    if (!volume_supported(format_features(v, volume_vk_format(format)))) {
+        ret res[Volume, Error].err{Error.image{ImageError.format_unsupported{}}};
+    }
 
     var ci: vk.ImageCreateInfo;
     ci.sType                 = vk.STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -304,6 +325,17 @@ pub fun volume_texel_bytes(f: VolumeFormat) usize {
     if (sel f.rgba8)   { ret 4; }
     if (sel f.rgba32f) { ret 16; }
     ret 8;
+}
+
+test volume_supported__needs_every_feature {
+    if (!volume_supported(VOLUME_FEATURES)) { ret 1; }
+    # rgba32_float on a device that stores and samples it but cannot filter it
+    val unfiltered: u32 = VOLUME_FEATURES & ~vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (volume_supported(unfiltered)) { ret 2; }
+    val unstored: u32 = VOLUME_FEATURES & ~vk.FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (volume_supported(unstored)) { ret 3; }
+    if (volume_supported(0))        { ret 4; }
+    ret 0;
 }
 
 test volume__formats_are_distinct_and_sized {
