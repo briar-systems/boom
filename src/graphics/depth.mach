@@ -15,3 +15,35 @@ pub fun depth_convention_same(a: DepthConvention, b: DepthConvention) bool {
     if (sel a.reversed) { ret sel b.reversed; }
     ret sel b.forward;
 }
+
+# Which fragments pass the depth test, named by depth order rather than by
+# comparison operator.
+#
+# NAMED NEARER AND FARTHER, NOT LESS AND GREATER. One pipeline description is
+# built under whichever convention the pass it is drawn in uses, and the same
+# operator means opposite things under the two: a reversed buffer stores a
+# nearer fragment as a larger value. Stating the order keeps a description
+# correct under both, and the pipeline turns it into the operator for the
+# convention it is built against.
+#
+# nearer is the first member, so a description built field by field compares as
+# the builders do.
+# ---
+# nearer:           pass when nearer than what is stored, the usual test
+# nearer_or_equal:  pass when nearer or at the same depth, for geometry drawn at
+#                   the far plane over a cleared buffer, such as a sky
+# equal:            pass only at exactly the stored depth, for shading after a
+#                   depth prepass
+# farther_or_equal: pass when farther or at the same depth
+# farther:          pass when farther than what is stored
+# always:           always pass, so depth_write stores depth without testing it
+# never:            never pass
+pub tag DepthCompare: u8 {
+    nearer;
+    nearer_or_equal;
+    equal;
+    farther_or_equal;
+    farther;
+    always;
+    never;
+}
