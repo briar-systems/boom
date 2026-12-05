@@ -1,7 +1,9 @@
 # What an app needs of a device before it can run at all.
 #
-# boom enables optional features where a device offers them, which is enough
-# for an app that can do without them. An app that cannot passes Requirements
+# A device is created with every optional feature off except
+# bufferDeviceAddress, which boom enables wherever it is offered and
+# renderer_limits reports, so an app that can do without it needs nothing here.
+# An app that needs a feature, or cannot run without one, passes Requirements
 # to renderer_init_requiring, and selection (boom.graphics.physical) treats them
 # as a hard filter beside the capability checks: a device lacking one is never
 # chosen, whatever its type, and BOOM_DEVICE naming such a device is refused.
@@ -12,7 +14,8 @@
 # ADDING A REQUIREMENT is a field in Requirements, its case in Requirement and
 # requirement_message, and its check in boom.graphics.physical.unmet against
 # what Candidate says the device offers. A feature that has to be enabled at
-# device creation is enabled there when it is required, never only offered.
+# device creation is enabled there when it is required, never only offered,
+# and Limits says whether the device was created with it.
 # Apps start from requirements_none and set what they need, so a field added
 # later leaves their code as it was.
 
@@ -32,10 +35,13 @@ use std.types.string.str;
 #                        them through
 # timestamps:            a queue boom records frames on that writes
 #                        timestamps, so renderer_timer can measure
+# shader_int64:          shaderInt64, a core Vulkan 1.0 feature, so an app's
+#                        modules may declare Int64 and use 64-bit integers
 pub rec Requirements {
     api_version:           u32;
     buffer_device_address: bool;
     timestamps:            bool;
+    shader_int64:          bool;
 }
 
 # one requirement a device did not meet, named as its Requirements field is
@@ -43,18 +49,21 @@ pub tag Requirement: u8 {
     api_version;
     buffer_device_address;
     timestamps;
+    shader_int64;
 }
 
 # requirements that every device meets, for an app to set its needs on
 pub fun requirements_none() Requirements {
-    ret Requirements{api_version: 0, buffer_device_address: false, timestamps: false};
+    ret Requirements{api_version: 0, buffer_device_address: false, timestamps: false,
+        shader_int64: false};
 }
 
 # a line saying which requirement no eligible device met
 pub fun requirement_message(r: Requirement) str {
     if (sel r.api_version) { ret "no eligible Vulkan device runs at the API version this app requires"; }
-    if (sel r.buffer_device_address) {
+    or (sel r.buffer_device_address) {
         ret "no eligible Vulkan device offers bufferDeviceAddress, which this app requires";
     }
-    ret "no eligible Vulkan device writes timestamps, which this app requires";
+    or (sel r.timestamps)   { ret "no eligible Vulkan device writes timestamps, which this app requires"; }
+    or (sel r.shader_int64) { ret "no eligible Vulkan device offers shaderInt64, which this app requires"; }
 }

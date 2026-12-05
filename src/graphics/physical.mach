@@ -17,9 +17,11 @@
 #
 # FEATURES BREAK TIES, THEY NEVER OUTRANK THE TYPE. boom requires no optional
 # feature: bufferDeviceAddress is enabled where offered and renderer_limits says
-# whether it was, so a device without it runs everything boom ships. Letting a
-# feature outrank the type would hand a game the cpu device over a discrete GPU
-# whose driver stops at 1.1, which is the failure this ranking exists to stop.
+# whether it was, so a device without it runs everything boom ships. Every other
+# optional feature is enabled only when the app requires it, so offering one the
+# app did not ask for buys nothing and breaks no tie. Letting a feature outrank
+# the type would hand a game the cpu device over a discrete GPU whose driver
+# stops at 1.1, which is the failure this ranking exists to stop.
 # So within one type a device offering bufferDeviceAddress is preferred, then
 # the higher API version it is used at, then enumeration order. A feature a game
 # cannot run without is a requirement it passes, never a place in this order.
@@ -126,6 +128,7 @@ pub rec DeviceInfo {
 # buffer_device_address: whether it offers bufferDeviceAddress
 # timestamp_valid_bits:  the timestampValidBits of the queue family boom would
 #                        record frames on, zero when it writes none
+# shader_int64:          whether it offers shaderInt64
 pub rec Candidate {
     name:                  str;
     device_type:           DeviceType;
@@ -133,6 +136,7 @@ pub rec Candidate {
     api_version:           u32;
     buffer_device_address: bool;
     timestamp_valid_bits:  u32;
+    shader_int64:          bool;
 }
 
 # the first requirement a device does not meet, in Requirements' field order
@@ -142,6 +146,7 @@ pub fun unmet(req: *Requirements, c: *Candidate) opt[Requirement] {
         ret opt[Requirement].some{Requirement.buffer_device_address{}};
     }
     if (req.timestamps && c.timestamp_valid_bits == 0) { ret opt[Requirement].some{Requirement.timestamps{}}; }
+    if (req.shader_int64 && !c.shader_int64)           { ret opt[Requirement].some{Requirement.shader_int64{}}; }
     ret opt[Requirement].none{};
 }
 
@@ -276,7 +281,7 @@ fun fold(c: u8) u8 {
 
 fun cand(name: str, t: DeviceType, capable: bool, version: u32, bda: bool) Candidate {
     ret Candidate{name: name, device_type: t, capable: capable, api_version: version,
-        buffer_device_address: bda, timestamp_valid_bits: 64};
+        buffer_device_address: bda, timestamp_valid_bits: 64, shader_int64: true};
 }
 
 fun picked(r: res[usize, DeviceError]) i64 {
@@ -403,6 +408,19 @@ test pick_device__requirements_filter_before_ranking {
     val by_index: opt[Requirement] = refused_for(pick_device(?c[0], 4, override_from("0", false), ?req));
     if (!(sel by_index.some && sel by_index.some.buffer_device_address))         { ret 12; }
     if (picked(pick_device(?c[0], 4, override_from("intel", false), ?req)) != 1) { ret 13; }
+    req               = requirements_none();
+    req.shader_int64  = true;
+    c[1].shader_int64 = false;
+    val named_int64: opt[Requirement] = refused_for(pick_device(?c[0], 4, override_from("intel", false), ?req));
+    if (!(sel named_int64.some && sel named_int64.some.shader_int64)) { ret 15; }
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 0)    { ret 16; }
+    # it filters before the ranking too, and names itself when nothing meets it
+    c[0].shader_int64 = false;
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 2) { ret 17; }
+    c[2].shader_int64 = false;
+    val int64: opt[Requirement] = refused_for(pick_device(?c[0], 4, Override.none{}, ?req));
+    if (!(sel int64.some && sel int64.some.shader_int64)) { ret 18; }
+    req.buffer_device_address = true;
     # an incapable device is refused as incapable before its features are asked
     c[3].buffer_device_address = false;
     val dead: res[usize, DeviceError] = pick_device(?c[0], 4, override_from("radeon", false), ?req);
