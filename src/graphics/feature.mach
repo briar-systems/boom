@@ -1,0 +1,855 @@
+# Device features: what a device offers, what an app asks for, what the device
+# is created with, and which SPIR-V capabilities that lets a module declare.
+#
+# ONE ENTRY PER FEATURE. feature_spec is the table: each Feature states its
+# Vulkan name, where a device reports it, how it is turned on, the lowest API
+# version it needs, the capabilities it licenses and the line printed when no
+# device offers it. Everything else reads the table: what a device offers
+# (features_offered), what it is created with (features_enabled), the structs
+# and extension names device creation passes (features_enabling), the
+# unmet-requirement message (feature_message) and the check of an app's modules
+# (module_unlicensed). A FeatureSet is the one shape all of those take, so a
+# device's offer, a selection candidate, an app's request and the created
+# device are compared as sets rather than copied field by field.
+#
+# WHERE A DEVICE REPORTS ONE is a Block and a field in it: a byte offset and the
+# bits that must all be set there, 1 for a VkBool32. A Block is one Vulkan
+# struct, read once per device and written once at creation: the 1.0
+# VkPhysicalDeviceFeatures, read on its own and passed as pEnabledFeatures; a
+# feature struct chained under VkPhysicalDeviceFeatures2 and into the
+# VkDeviceCreateInfo, a core versioned one or an extension's; or a property
+# struct chained under VkPhysicalDeviceProperties2, which is reported and never
+# enabled. A block's spec names its sType, its size, the API version it is read
+# at and the device extension it belongs to, which must be offered for it to be
+# read and is enabled by name with any feature in it. Block none is no struct:
+# such a feature is offered by the API version alone.
+#
+# ONE RULE FOR TURNING ONE ON. A feature is on in the device exactly when the
+# device offers it and either the app asked for it (enable asked, through
+# Requirements.features or Requirements.wanted) or the API version grants it
+# without asking (enable implied). An implied entry is what Vulkan allows every
+# device used at its version, Shader and the rest of the 1.0 capabilities: it
+# sits in the same table so a module is checked against one list. Nothing is on
+# because a device happens to offer it.
+#
+# ADDING A FEATURE is a case in Feature and its arm in feature_spec. A field of
+# a block already here is that and nothing else. A block not yet here is a case
+# in Block and its arm in block_spec as well, and a struct binding in mach-vk if
+# it has none. Each kind:
+#
+#   1.0 feature (shaderFloat64):    block features_1_0,
+#                                   $offset_of(vk.PhysicalDeviceFeatures, shaderFloat64)
+#   core versioned (shaderInt8):    block features_1_2,
+#                                   $offset_of(vk.PhysicalDeviceVulkan12Features, shaderInt8)
+#   extension's (rayQuery):         a Block whose spec names
+#                                   "VK_KHR_ray_query" and the struct's sType
+#   property bits (subgroup vote):  a properties Block, the field's offset and
+#                                   the bits as mask
+#
+# Apps name features by case, Feature.shader_int64{}, so a case is never
+# renamed or removed once released, and a new one changes no app's code.
+
+use boom.graphics.spirvread.OP_CAPABILITY;
+use boom.graphics.spirvread.SPV_HEADER_WORDS;
+use boom.graphics.spirvread.spv_is_module;
+use boom.graphics.spirvread.spv_len;
+use boom.graphics.spirvread.spv_op;
+use boom.graphics.spirvread.spv_word;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use vk.lib.vk;
+
+# Packed API versions, as (major << 22) | (minor << 12) | patch.
+#
+# Defined here because mach-vk generates declarations from the registry and the
+# version macros are not declarations.
+pub val API_VERSION_1_0: u32 = 0x00400000;
+pub val API_VERSION_1_1: u32 = 0x00401000;
+pub val API_VERSION_1_2: u32 = 0x00402000;
+pub val API_VERSION_1_3: u32 = 0x00403000;
+
+# a device feature boom knows, named as its Vulkan feature is
+# ---
+# core_1_0:                  the capabilities Vulkan 1.0 allows every device:
+#                            Shader, Matrix, InputAttachment, Sampled1D,
+#                            Image1D, SampledBuffer, ImageBuffer, ImageQuery and
+#                            DerivativeControl. Implied, never asked for
+# shader_int64:              shaderInt64, so a module may declare Int64
+# buffer_device_address:     bufferDeviceAddress, core and optional in 1.2, so
+#                            storage buffers have addresses and a module may
+#                            declare PhysicalStorageBufferAddresses
+# subgroup_basic:            the basic subgroup operations of 1.1, GroupNonUniform
+# subgroup_vote:             GroupNonUniformVote
+# subgroup_arithmetic:       GroupNonUniformArithmetic
+# subgroup_ballot:           GroupNonUniformBallot
+# subgroup_shuffle:          GroupNonUniformShuffle
+# subgroup_shuffle_relative: GroupNonUniformShuffleRelative
+# subgroup_clustered:        GroupNonUniformClustered
+# subgroup_quad:             GroupNonUniformQuad
+pub tag Feature: u8 {
+    core_1_0;
+    shader_int64;
+    buffer_device_address;
+    subgroup_basic;
+    subgroup_vote;
+    subgroup_arithmetic;
+    subgroup_ballot;
+    subgroup_shuffle;
+    subgroup_shuffle_relative;
+    subgroup_clustered;
+    subgroup_quad;
+}
+
+# a set of features, one bit per Feature case
+# ---
+# bits: bit n is the case declared nth
+pub rec FeatureSet {
+    bits: u128;
+}
+
+# one Vulkan struct features are read from and written to
+# ---
+# none:         no struct; a feature here is offered by the API version alone
+# features_1_0: VkPhysicalDeviceFeatures
+# features_1_2: VkPhysicalDeviceVulkan12Features
+# subgroup:     VkPhysicalDeviceSubgroupProperties
+pub tag Block: u8 {
+    none;
+    features_1_0;
+    features_1_2;
+    subgroup;
+}
+
+# how a block is read and written
+# ---
+# none:       not a struct
+# core:       VkPhysicalDeviceFeatures, read with vkGetPhysicalDeviceFeatures and
+#             passed as pEnabledFeatures, which any version accepts
+# features:   chained under VkPhysicalDeviceFeatures2 and into VkDeviceCreateInfo
+# properties: chained under VkPhysicalDeviceProperties2, and never enabled
+pub tag BlockKind: u8 {
+    none;
+    core;
+    features;
+    properties;
+}
+
+# what one block is
+# ---
+# kind:      how it is read and written
+# stype:     its sType, unused for none and core
+# size:      its size in bytes, at most BLOCK_WORDS words
+# version:   the API version it is read at. a chained block is read through a
+#            1.1 query, so it is never below 1.1
+# extension: the device extension it belongs to, nil for a core one. the block
+#            is read only where the device offers it, and enabled by name with
+#            any feature in it
+pub rec BlockSpec {
+    kind:      BlockKind;
+    stype:     i32;
+    size:      usize;
+    version:   u32;
+    extension: str;
+}
+
+# the struct behind each block
+pub fun block_spec(b: Block) BlockSpec {
+    if (sel b.none) { ret BlockSpec{kind: BlockKind.none{}, stype: 0, size: 0, version: API_VERSION_1_0, extension: nil}; }
+    or (sel b.features_1_0) {
+        ret BlockSpec{kind: BlockKind.core{}, stype: 0, size: $size_of(vk.PhysicalDeviceFeatures),
+            version: API_VERSION_1_0, extension: nil};
+    }
+    or (sel b.features_1_2) {
+        ret BlockSpec{kind: BlockKind.features{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            size: $size_of(vk.PhysicalDeviceVulkan12Features), version: API_VERSION_1_2, extension: nil};
+    }
+    or (sel b.subgroup) {
+        ret BlockSpec{kind: BlockKind.properties{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+            size: $size_of(vk.PhysicalDeviceSubgroupProperties), version: API_VERSION_1_1, extension: nil};
+    }
+}
+
+# when a feature a device offers is on
+# ---
+# asked:   when the app asks for it, in Requirements.features or wanted
+# implied: always, because the API version grants it to every device
+pub tag Enable: u8 {
+    asked;
+    implied;
+}
+
+# a SPIR-V capability, by its number in the specification and its name there
+pub rec Capability {
+    id:   u32;
+    name: str;
+}
+
+# the most capabilities one feature licenses
+pub val MAX_LICENSES: usize = 12;
+
+# the capabilities a feature licenses
+# ---
+# n:    how many
+# caps: the first n
+pub rec Licenses {
+    n:    usize;
+    caps: [12]Capability;
+}
+
+# what one feature is
+# ---
+# name:     Vulkan's name for it, as the specification spells it
+# block:    the struct a device reports it in
+# offset:   the byte offset of its field in that struct
+# mask:     the bits of that field that must all be set: 1 for a VkBool32,
+#           the operation's bit for a subgroup property
+# version:  the lowest API version it needs past its block's, zero for none
+# enable:   when an offered one is on
+# licenses: the SPIR-V capabilities a module may declare when it is on
+# unmet:    the line printed when an app requires it and no device offers it
+pub rec FeatureSpec {
+    name:     str;
+    block:    Block;
+    offset:   usize;
+    mask:     u32;
+    version:  u32;
+    enable:   Enable;
+    licenses: Licenses;
+    unmet:    str;
+}
+
+# the table: what each feature is
+pub fun feature_spec(f: Feature) FeatureSpec {
+    if (sel f.core_1_0) {
+        ret FeatureSpec{name: "Vulkan 1.0", block: Block.none{}, offset: 0, mask: 0, version: API_VERSION_1_0,
+            enable:   Enable.implied{},
+            licenses: licenses(cap(0, "Matrix"), cap(1, "Shader"), cap(40, "InputAttachment"), cap(43, "Sampled1D"),
+            cap(44, "Image1D"), cap(46, "SampledBuffer"), cap(47, "ImageBuffer"), cap(50, "ImageQuery"),
+            cap(51, "DerivativeControl")),
+            unmet: "no eligible Vulkan device runs Vulkan 1.0"};
+    }
+    or (sel f.shader_int64) {
+        ret FeatureSpec{name: "shaderInt64", block: Block.features_1_0{},
+            offset:   $offset_of(vk.PhysicalDeviceFeatures, shaderInt64), mask: 1, version: 0, enable: Enable.asked{},
+            licenses: licenses(cap(11, "Int64")),
+            unmet:    "no eligible Vulkan device offers shaderInt64, which this app requires"};
+    }
+    or (sel f.buffer_device_address) {
+        ret FeatureSpec{name: "bufferDeviceAddress", block: Block.features_1_2{},
+            offset: $offset_of(vk.PhysicalDeviceVulkan12Features, bufferDeviceAddress), mask: 1, version: 0,
+            enable: Enable.asked{}, licenses: licenses(cap(5347, "PhysicalStorageBufferAddresses")),
+            unmet:  "no eligible Vulkan device offers bufferDeviceAddress, which this app requires"};
+    }
+    or (sel f.subgroup_basic) {
+        ret subgroup("subgroup basic operations", vk.SUBGROUP_FEATURE_BASIC_BIT, cap(61, "GroupNonUniform"),
+            "no eligible Vulkan device offers subgroup basic operations, which this app requires");
+    }
+    or (sel f.subgroup_vote) {
+        ret subgroup("subgroup vote operations", vk.SUBGROUP_FEATURE_VOTE_BIT, cap(62, "GroupNonUniformVote"),
+            "no eligible Vulkan device offers subgroup vote operations, which this app requires");
+    }
+    or (sel f.subgroup_arithmetic) {
+        ret subgroup("subgroup arithmetic operations", vk.SUBGROUP_FEATURE_ARITHMETIC_BIT,
+            cap(63, "GroupNonUniformArithmetic"),
+            "no eligible Vulkan device offers subgroup arithmetic operations, which this app requires");
+    }
+    or (sel f.subgroup_ballot) {
+        ret subgroup("subgroup ballot operations", vk.SUBGROUP_FEATURE_BALLOT_BIT, cap(64, "GroupNonUniformBallot"),
+            "no eligible Vulkan device offers subgroup ballot operations, which this app requires");
+    }
+    or (sel f.subgroup_shuffle) {
+        ret subgroup("subgroup shuffle operations", vk.SUBGROUP_FEATURE_SHUFFLE_BIT,
+            cap(65, "GroupNonUniformShuffle"),
+            "no eligible Vulkan device offers subgroup shuffle operations, which this app requires");
+    }
+    or (sel f.subgroup_shuffle_relative) {
+        ret subgroup("subgroup relative shuffle operations", vk.SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+            cap(66, "GroupNonUniformShuffleRelative"),
+            "no eligible Vulkan device offers subgroup relative shuffle operations, which this app requires");
+    }
+    or (sel f.subgroup_clustered) {
+        ret subgroup("subgroup clustered operations", vk.SUBGROUP_FEATURE_CLUSTERED_BIT,
+            cap(67, "GroupNonUniformClustered"),
+            "no eligible Vulkan device offers subgroup clustered operations, which this app requires");
+    }
+    or (sel f.subgroup_quad) {
+        ret subgroup("subgroup quad operations", vk.SUBGROUP_FEATURE_QUAD_BIT, cap(68, "GroupNonUniformQuad"),
+            "no eligible Vulkan device offers subgroup quad operations, which this app requires");
+    }
+}
+
+# a subgroup operation, one bit of supportedOperations, asked for and
+# licensing its one capability
+fun subgroup(name: str, bit: u32, c: Capability, unmet: str) FeatureSpec {
+    ret FeatureSpec{name: name, block: Block.subgroup{},
+        offset: $offset_of(vk.PhysicalDeviceSubgroupProperties, supportedOperations), mask: bit, version: 0,
+        enable: Enable.asked{}, licenses: licenses(c), unmet: unmet};
+}
+
+fun cap(id: u32, name: str) Capability {
+    ret Capability{id: id, name: name};
+}
+
+# the capabilities given, at most MAX_LICENSES of them
+fun licenses(va: ...) Licenses {
+    var l: Licenses;
+    $each c in va {
+        l.caps[l.n] = c;
+        l.n         = l.n + 1;
+    }
+    ret l;
+}
+
+# Vulkan's name for a feature
+pub fun feature_name(f: Feature) str {
+    ret feature_spec(f).name;
+}
+
+# the line saying no eligible device offers a feature the app requires
+pub fun feature_message(f: Feature) str {
+    ret feature_spec(f).unmet;
+}
+
+# the set holding no feature
+pub fun features_none() FeatureSet {
+    ret FeatureSet{bits: 0};
+}
+
+# a set with one more feature in it
+# ---
+# s:   the set
+# f:   the feature to add
+# ret: s with f
+pub fun features_with(s: FeatureSet, f: Feature) FeatureSet {
+    ret FeatureSet{bits: s.bits | feature_bit(f)};
+}
+
+# whether a set holds a feature
+pub fun features_has(s: FeatureSet, f: Feature) bool {
+    ret (s.bits & feature_bit(f)) != 0;
+}
+
+# every feature in either set
+pub fun features_union(a: FeatureSet, b: FeatureSet) FeatureSet {
+    ret FeatureSet{bits: a.bits | b.bits};
+}
+
+# every feature in both sets
+pub fun features_common(a: FeatureSet, b: FeatureSet) FeatureSet {
+    ret FeatureSet{bits: a.bits & b.bits};
+}
+
+# a set without one feature
+pub fun features_without(s: FeatureSet, f: Feature) FeatureSet {
+    ret FeatureSet{bits: s.bits & ~feature_bit(f)};
+}
+
+# how many features a set holds
+pub fun features_count(s: FeatureSet) u32 {
+    var n:    u32  = 0;
+    var bits: u128 = s.bits;
+    for (bits != 0) {
+        n    = n + (bits & 1)::u32;
+        bits = bits >> 1;
+    }
+    ret n;
+}
+
+# the first feature, in declaration order, that need holds and have does not
+pub fun features_missing(need: FeatureSet, have: FeatureSet) opt[Feature] {
+    $each c in $cases(Feature) {
+        val f: Feature = Feature.[c]{};
+        if (features_has(need, f) && !features_has(have, f)) { ret opt[Feature].some{f}; }
+    }
+    ret opt[Feature].none{};
+}
+
+fun feature_bit(f: Feature) u128 {
+    $each c in $cases(Feature) {
+        $if (c.code >= 128) { $error("a FeatureSet holds 128 features"); }
+        if (sel f.[c])      { ret 1::u128 << c.code::u128; }
+    }
+    ret 0;
+}
+
+# the words one block's struct is held in, which every block's size fits
+pub val BLOCK_WORDS: usize = 32;
+# the most blocks there may be
+pub val MAX_BLOCKS: usize = 8;
+
+# Blocks read from a device, or written for its creation: each a Vulkan struct
+# held in place, so its fields are read and written by offset and it is passed
+# to Vulkan where it lies.
+# ---
+# present: whether each block holds its struct
+# data:    each block's struct, zero past what was written
+pub rec Blocks {
+    present: [8]bool;
+    data:    [8][32]u64;
+}
+
+fun block_index(b: Block) usize {
+    $each c in $cases(Block) {
+        $if (c.code >= 8) { $error("Blocks holds MAX_BLOCKS blocks"); }
+        if (sel b.[c])    { ret c.code::usize; }
+    }
+    ret 0;
+}
+
+# where a block's struct lies, for Vulkan to read or fill
+pub fun block_data(q: *Blocks, b: Block) ptr {
+    ret ?q.data[block_index(b)][0];
+}
+
+# Start a block's struct: zeroed, its sType set where it has one, and present.
+#
+# A struct chained under a query or a create info begins with sType and pNext
+# as every extensible Vulkan struct does, which is what lets one routine start
+# and chain them all.
+pub fun block_open(q: *Blocks, b: Block) {
+    val i: usize = block_index(b);
+    var w: usize = 0;
+    for (w < BLOCK_WORDS) {
+        q.data[i][w] = 0;
+        w            = w + 1;
+    }
+    q.present[i] = true;
+    val s: BlockSpec = block_spec(b);
+    if (sel s.kind.features || sel s.kind.properties) {
+        val h: *vk.BaseOutStructure = block_data(q, b);
+        h.sType = s.stype;
+        h.pNext = nil;
+    }
+}
+
+# Link every present block of one kind through pNext, for a query or a create
+# info to point at.
+# ---
+# q:          the blocks
+# properties: the property blocks rather than the feature ones
+# ret:        the first block of the chain, nil when none is present
+pub fun blocks_chain(q: *Blocks, properties: bool) ptr {
+    var head: *vk.BaseOutStructure = nil;
+    $each c in $cases(Block) {
+        val b:       Block     = Block.[c]{};
+        val s:       BlockSpec = block_spec(b);
+        val chained: bool      = (sel s.kind.features && !properties) || (sel s.kind.properties && properties);
+        if (chained && q.present[block_index(b)]) {
+            val h: *vk.BaseOutStructure = block_data(q, b);
+            h.pNext = head;
+            head    = h;
+        }
+    }
+    ret head;
+}
+
+# The 1.0 VkPhysicalDeviceFeatures where its block is present, for
+# vkGetPhysicalDeviceFeatures to fill or pEnabledFeatures to point at, and nil
+# where it is not.
+pub fun blocks_core(q: *Blocks) ptr {
+    $each c in $cases(Block) {
+        val b: Block     = Block.[c]{};
+        val s: BlockSpec = block_spec(b);
+        if (sel s.kind.core && q.present[block_index(b)]) { ret block_data(q, b); }
+    }
+    ret nil;
+}
+
+# Open every block a device can be asked for, to be filled by its queries:
+# vkGetPhysicalDeviceFeatures into blocks_core, and the 1.1 queries through
+# blocks_chain.
+# ---
+# q:       the blocks, all absent
+# version: the API version the device is used at
+# exts:    the extensions the device offers
+# n:       how many
+pub fun blocks_query(q: *Blocks, version: u32, exts: *vk.ExtensionProperties, n: usize) {
+    $each c in $cases(Block) {
+        val b: Block = Block.[c]{};
+        if (block_available(block_spec(b), version, exts, n)) { block_open(q, b); }
+    }
+}
+
+# the field of a feature in its block's struct
+fun field(q: *Blocks, f: FeatureSpec) *u32 {
+    val base: *u8 = block_data(q, f.block);
+    val at:   ptr = ?base[f.offset];
+    ret at;
+}
+
+# Whether a device has a block to read: its version is reached, and it offers
+# the block's extension where the block has one.
+# ---
+# s:       the block
+# version: the API version the device is used at
+# exts:    the extensions the device offers
+# n:       how many
+pub fun block_available(s: BlockSpec, version: u32, exts: *vk.ExtensionProperties, n: usize) bool {
+    if (sel s.kind.none || version < s.version) { ret false; }
+    if (s.extension == nil)                     { ret true; }
+    var i: usize = 0;
+    for (i < n) {
+        if (str_equals(?exts[i].extensionName[0], s.extension)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# The features a device offers, from the blocks read from it.
+#
+# A block the device was not asked for, because its version or extension is
+# missing, offers nothing, so a feature is never offered past what the device
+# can be asked.
+# ---
+# q:       the blocks read from the device, each present that was read
+# version: the API version the device is used at
+pub fun features_offered(q: *Blocks, version: u32) FeatureSet {
+    var s: FeatureSet = features_none();
+    $each c in $cases(Feature) {
+        val f:    Feature     = Feature.[c]{};
+        val spec: FeatureSpec = feature_spec(f);
+        if (version >= spec.version) {
+            if (sel spec.block.none) { s = features_with(s, f); }
+            or (q.present[block_index(spec.block)] && (@field(q, spec) & spec.mask) == spec.mask) {
+                s = features_with(s, f);
+            }
+        }
+    }
+    ret s;
+}
+
+# What a device is created with: of what it offers, every implied feature and
+# every one the app asked for.
+# ---
+# offered: what the device offers
+# asked:   what the app asked for, required or wanted
+pub fun features_enabled(offered: FeatureSet, asked: FeatureSet) FeatureSet {
+    var s: FeatureSet = features_none();
+    $each c in $cases(Feature) {
+        val f:    Feature     = Feature.[c]{};
+        val spec: FeatureSpec = feature_spec(f);
+        if (features_has(offered, f) && (sel spec.enable.implied || features_has(asked, f))) {
+            s = features_with(s, f);
+        }
+    }
+    ret s;
+}
+
+# The structs and extension names a device is created with for its features.
+#
+# An asked feature in a feature block sets its field; a property or an implied
+# one sets nothing, since Vulkan has nothing to turn on. Any feature whose block
+# belongs to an extension enables that extension, once.
+# ---
+# enabled: what the device is created with, from features_enabled
+# out:     the feature blocks, the 1.0 one for pEnabledFeatures and the rest for
+#          blocks_chain; each is present only when a field in it is set
+# exts:    where the extension names are written, MAX_BLOCKS of them, which
+#          holds every block's one
+# ret:     how many names were written
+pub fun features_enabling(enabled: FeatureSet, out: *Blocks, exts: *str) usize {
+    var n: usize = 0;
+    $each c in $cases(Feature) {
+        val f: Feature = Feature.[c]{};
+        if (features_has(enabled, f)) {
+            val spec: FeatureSpec = feature_spec(f);
+            val b:    BlockSpec   = block_spec(spec.block);
+            if (sel spec.enable.asked && (sel b.kind.core || sel b.kind.features)) {
+                if (!out.present[block_index(spec.block)]) { block_open(out, spec.block); }
+                val w: *u32 = field(out, spec);
+                @w = @w | spec.mask;
+            }
+            if (b.extension != nil) {
+                var seen: bool  = false;
+                var i:    usize = 0;
+                for (i < n) {
+                    if (str_equals(exts[i], b.extension)) { seen = true; }
+                    i = i + 1;
+                }
+                if (!seen) {
+                    exts[n] = b.extension;
+                    n       = n + 1;
+                }
+            }
+        }
+    }
+    ret n;
+}
+
+# A capability a module declares that the device was not created to allow.
+# ---
+# capability: its number in the SPIR-V specification; capability_name names it
+# feature:    the first feature in the table that would allow it, which an app
+#             asks for in Requirements; none when no feature boom knows does
+pub rec Unlicensed {
+    capability: u32;
+    feature:    opt[Feature];
+}
+
+# The first capability a module declares that no feature in a set licenses.
+#
+# What keeps an app's module from reaching a driver on a device that never
+# enabled what it needs: a driver may honour one anyway, so it works on one
+# machine and fails on another. Shader and the rest of what Vulkan 1.0 allows
+# are licensed by core_1_0, which every created device has.
+# ---
+# m:       the module's bytes, a SPIR-V module (spv_is_module)
+# len:     its length in bytes
+# enabled: what the device was created with
+# ret:     the capability refused, or none when every one is licensed
+pub fun module_unlicensed(m: *u8, len: usize, enabled: FeatureSet) opt[Unlicensed] {
+    if (!spv_is_module(m, len)) { ret opt[Unlicensed].none{}; }
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[Unlicensed].none{}; }
+        if (spv_op(m, at) == OP_CAPABILITY && n >= 2) {
+            val c: u32 = spv_word(m, at + 1);
+            if (!licensed(c, enabled)) {
+                ret opt[Unlicensed].some{Unlicensed{capability: c, feature: licensing(c)}};
+            }
+        }
+        at = at + n;
+    }
+    ret opt[Unlicensed].none{};
+}
+
+# whether some feature in a set licenses a capability
+fun licensed(c: u32, s: FeatureSet) bool {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if (features_has(s, f) && licenses_capability(feature_spec(f), c)) { ret true; }
+    }
+    ret false;
+}
+
+# the first feature that licenses a capability
+fun licensing(c: u32) opt[Feature] {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if (licenses_capability(feature_spec(f), c)) { ret opt[Feature].some{f}; }
+    }
+    ret opt[Feature].none{};
+}
+
+fun licenses_capability(spec: FeatureSpec, c: u32) bool {
+    var i: usize = 0;
+    for (i < spec.licenses.n) {
+        if (spec.licenses.caps[i].id == c) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the SPIR-V name of a capability some feature licenses, or "an unnamed
+# capability" for one no feature boom knows does
+pub fun capability_name(c: u32) str {
+    $each k in $cases(Feature) {
+        val spec: FeatureSpec = feature_spec(Feature.[k]{});
+        var i:    usize       = 0;
+        for (i < spec.licenses.n) {
+            if (spec.licenses.caps[i].id == c) { ret spec.licenses.caps[i].name; }
+            i = i + 1;
+        }
+    }
+    ret "an unnamed capability";
+}
+
+# a module of a header and one OpCapability per capability given, at most 8
+#[testing]
+pub fun module_declaring(caps: *u32, n: usize, out: *[64]u8) usize {
+    var words: [13]u32;
+    words[0] = 0x07230203;
+    words[1] = 0x00010000;
+    words[2] = 0;
+    words[3] = 1;
+    words[4] = 0;
+    var i: usize = 0;
+    for (i < n) {
+        words[5 + i * 2]     = (2::u32 << 16) | OP_CAPABILITY;
+        words[5 + i * 2 + 1] = caps[i];
+        i                    = i + 1;
+    }
+    val count: usize = 5 + n * 2;
+    var w:     usize = 0;
+    for (w < count) {
+        out[0][w * 4]     = (words[w] & 0xff)::u8;
+        out[0][w * 4 + 1] = ((words[w] >> 8) & 0xff)::u8;
+        out[0][w * 4 + 2] = ((words[w] >> 16) & 0xff)::u8;
+        out[0][w * 4 + 3] = ((words[w] >> 24) & 0xff)::u8;
+        w                 = w + 1;
+    }
+    ret count * 4;
+}
+
+# whether a module is refused against a set
+#[testing]
+fun refused(m: *u8, len: usize, s: FeatureSet) bool {
+    val u: opt[Unlicensed] = module_unlicensed(m, len, s);
+    ret sel u.some;
+}
+
+test feature_spec__every_entry_fits_its_block {
+    # a chained block is read through a 1.1 query, and every struct lies in
+    # the words Blocks gives it
+    $each c in $cases(Block) {
+        val s: BlockSpec = block_spec(Block.[c]{});
+        if (s.size > BLOCK_WORDS * 8)                                                      { ret 1; }
+        if ((sel s.kind.features || sel s.kind.properties) && s.version < API_VERSION_1_1) { ret 2; }
+    }
+    $each c in $cases(Feature) {
+        val f: FeatureSpec = feature_spec(Feature.[c]{});
+        val b: BlockSpec   = block_spec(f.block);
+        if (!(sel b.kind.none) && (f.offset + 4 > b.size || f.mask == 0)) { ret 3; }
+        if (f.licenses.n == 0 || f.licenses.n > MAX_LICENSES)             { ret 4; }
+        if (f.name == nil || f.unmet == nil)                              { ret 5; }
+    }
+    ret 0;
+}
+
+test features_with__a_set_of_cases {
+    var s: FeatureSet = features_none();
+    if (features_has(s, Feature.shader_int64{}) || features_count(s) != 0) { ret 1; }
+    s = features_with(s, Feature.shader_int64{});
+    s = features_with(s, Feature.subgroup_quad{});
+    s = features_with(s, Feature.shader_int64{});
+    if (!features_has(s, Feature.shader_int64{}) || !features_has(s, Feature.subgroup_quad{})) { ret 2; }
+    if (features_has(s, Feature.buffer_device_address{}) || features_count(s) != 2)            { ret 3; }
+    val bda:  FeatureSet   = features_with(features_none(), Feature.buffer_device_address{});
+    val need: FeatureSet   = features_union(s, bda);
+    val lack: opt[Feature] = features_missing(need, s);
+    if (!(sel lack.some && sel lack.some.buffer_device_address)) { ret 4; }
+    val met: opt[Feature] = features_missing(s, need);
+    if (!(sel met.none)) { ret 5; }
+    ret 0;
+}
+
+test features_offered__reads_each_kind_of_block {
+    var q: Blocks;
+    # nothing read offers only what the version grants
+    var s: FeatureSet = features_offered(?q, API_VERSION_1_0);
+    if (!features_has(s, Feature.core_1_0{}) || features_count(s) != 1) { ret 1; }
+    block_open(?q, Block.features_1_0{});
+    block_open(?q, Block.features_1_2{});
+    block_open(?q, Block.subgroup{});
+    val core: *vk.PhysicalDeviceFeatures = block_data(?q, Block.features_1_0{});
+    core.shaderInt64 = 1;
+    val v12: *vk.PhysicalDeviceVulkan12Features = block_data(?q, Block.features_1_2{});
+    v12.bufferDeviceAddress = 1;
+    val sub: *vk.PhysicalDeviceSubgroupProperties = block_data(?q, Block.subgroup{});
+    sub.supportedOperations = vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_VOTE_BIT;
+    s                       = features_offered(?q, API_VERSION_1_2);
+    if (!features_has(s, Feature.shader_int64{}) || !features_has(s, Feature.buffer_device_address{})) { ret 2; }
+    if (!features_has(s, Feature.subgroup_basic{}) || !features_has(s, Feature.subgroup_vote{}))       { ret 3; }
+    if (features_has(s, Feature.subgroup_ballot{}) || features_count(s) != 5)                          { ret 4; }
+    # a block that was not read offers nothing, whatever it holds
+    q.present[block_index(Block.features_1_2{})] = false;
+    s                                            = features_offered(?q, API_VERSION_1_2);
+    if (features_has(s, Feature.buffer_device_address{}) || !features_has(s, Feature.shader_int64{})) { ret 5; }
+    ret 0;
+}
+
+test block_available__version_and_extension {
+    var exts: [2]vk.ExtensionProperties;
+    exts[0].extensionName[0] = 'V';
+    exts[0].extensionName[1] = 'K';
+    exts[0].extensionName[2] = 0;
+    val v12: BlockSpec = block_spec(Block.features_1_2{});
+    if (block_available(v12, API_VERSION_1_1, ?exts[0], 1))                      { ret 1; }
+    if (!block_available(v12, API_VERSION_1_3, ?exts[0], 1))                     { ret 2; }
+    if (block_available(block_spec(Block.none{}), API_VERSION_1_3, ?exts[0], 1)) { ret 3; }
+    # an extension's block is read only where the device offers it
+    var ray: BlockSpec = v12;
+    ray.extension = "VK";
+    if (!block_available(ray, API_VERSION_1_2, ?exts[0], 1)) { ret 4; }
+    if (block_available(ray, API_VERSION_1_2, ?exts[0], 0))  { ret 5; }
+    ray.extension = "VK_KHR_ray_query";
+    if (block_available(ray, API_VERSION_1_2, ?exts[0], 1)) { ret 6; }
+    ret 0;
+}
+
+test features_enabled__offered_and_asked_or_implied {
+    var offered: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    offered = features_with(offered, Feature.shader_int64{});
+    offered = features_with(offered, Feature.buffer_device_address{});
+    # nothing is on because it is offered, but what the version implies
+    val none: FeatureSet = features_enabled(offered, features_none());
+    if (!features_has(none, Feature.core_1_0{}) || features_count(none) != 1) { ret 1; }
+    var asked: FeatureSet = features_with(features_none(), Feature.buffer_device_address{});
+    asked = features_with(asked, Feature.subgroup_vote{});
+    val on: FeatureSet = features_enabled(offered, asked);
+    if (!features_has(on, Feature.buffer_device_address{}) || features_has(on, Feature.shader_int64{})) { ret 2; }
+    if (features_has(on, Feature.subgroup_vote{}) || features_count(on) != 2)                           { ret 3; }
+    ret 0;
+}
+
+test features_enabling__sets_each_field_in_its_block {
+    var on: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    var q:  Blocks;
+    var ex: [8]str;
+    # nothing asked sets nothing
+    if (features_enabling(on, ?q, ?ex[0]) != 0)                   { ret 1; }
+    if (blocks_core(?q) != nil || blocks_chain(?q, false) != nil) { ret 2; }
+    on = features_with(on, Feature.shader_int64{});
+    on = features_with(on, Feature.buffer_device_address{});
+    on = features_with(on, Feature.subgroup_vote{});
+    if (features_enabling(on, ?q, ?ex[0]) != 0) { ret 3; }
+    val core: *vk.PhysicalDeviceFeatures = blocks_core(?q);
+    if (core == nil)                                      { ret 4; }
+    if (core.shaderInt64 != 1 || core.shaderFloat64 != 0) { ret 4; }
+    val v12: *vk.PhysicalDeviceVulkan12Features = block_data(?q, Block.features_1_2{});
+    if (v12.sType != vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES || v12.bufferDeviceAddress != 1) {
+        ret 5;
+    }
+    if (v12.bufferDeviceAddressCaptureReplay != 0) { ret 6; }
+    # a property has nothing to turn on, and the 1.0 block is never chained
+    if (q.present[block_index(Block.subgroup{})]) { ret 7; }
+    val head: ptr = blocks_chain(?q, false);
+    if (head != (?q.data[block_index(Block.features_1_2{})][0])::ptr) { ret 8; }
+    if (v12.pNext != nil || blocks_chain(?q, true) != nil)            { ret 9; }
+    ret 0;
+}
+
+test module_unlicensed__each_capability_against_the_device {
+    var caps: [3]u32;
+    var m:    [64]u8;
+    val core: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    caps[0] = 1;
+    var len: usize = module_declaring(?caps[0], 1, ?m);
+    if (refused(?m[0], len, core)) { ret 1; }
+    # Int64 is refused until the device has shaderInt64, and names it
+    caps[1] = 11;
+    len     = module_declaring(?caps[0], 2, ?m);
+    val int64: opt[Unlicensed] = module_unlicensed(?m[0], len, core);
+    if (sel int64.none)              { ret 2; }
+    if (int64.some.capability != 11) { ret 2; }
+    val named: opt[Feature] = int64.some.feature;
+    if (!(sel named.some && sel named.some.shader_int64)) { ret 3; }
+    if (!str_equals(capability_name(11), "Int64"))        { ret 4; }
+    val with: FeatureSet = features_with(core, Feature.shader_int64{});
+    if (refused(?m[0], len, with)) { ret 5; }
+    # Shader itself needs the 1.0 entry, so a set without it refuses everything
+    if (!(refused(?m[0], len, features_with(features_none(), Feature.shader_int64{})))) { ret 6; }
+    # a capability no feature licenses is refused with none to ask for
+    caps[2] = 2;
+    len     = module_declaring(?caps[0], 3, ?m);
+    val geometry: opt[Unlicensed] = module_unlicensed(?m[0], len, with);
+    if (sel geometry.none)             { ret 7; }
+    if (geometry.some.capability != 2) { ret 7; }
+    val nobody: opt[Feature] = geometry.some.feature;
+    if (!(sel nobody.none)) { ret 8; }
+    caps[2] = 62;
+    len     = module_declaring(?caps[0], 3, ?m);
+    val vote: opt[Unlicensed] = module_unlicensed(?m[0], len, with);
+    if (sel vote.none) { ret 9; }
+    val by: opt[Feature] = vote.some.feature;
+    if (!(sel by.some && sel by.some.subgroup_vote))                       { ret 10; }
+    if (refused(?m[0], len, features_with(with, Feature.subgroup_vote{}))) { ret 11; }
+    ret 0;
+}

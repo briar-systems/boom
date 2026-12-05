@@ -56,6 +56,8 @@ use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
+use boom.graphics.feature.Feature;
+use boom.graphics.feature.features_has;
 use boom.graphics.frame.MAX_FRAMES_IN_FLIGHT;
 use boom.graphics.limits.IMAGE_BASE;
 use boom.graphics.limits.MAX_IMAGE_BINDINGS;
@@ -163,9 +165,11 @@ pub fun storage_buffer_alloc(d: *Device, size: usize) res[StorageBuffer, Error] 
     var usage: u32 = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT
         | vk.BUFFER_USAGE_VERTEX_BUFFER_BIT
         | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
-    # every buffer has an address where the device can give one, so no path
-    # that makes a buffer needs a variant that makes one addressable
-    if (v.limits.buffer_device_address) { usage = usage | vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; }
+    # every buffer has an address where the device was created to give one, so
+    # no path that makes a buffer needs a variant that makes one addressable
+    if (features_has(v.limits.features, Feature.buffer_device_address{})) {
+        usage = usage | vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
     val ir: err[Error] = buffer_init(?b.buffer, v, size::u64, usage, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (sel ir.err) { ret res[StorageBuffer, Error].err{ir.err}; }
 
@@ -204,12 +208,13 @@ pub fun storage_buffer_size(b: *StorageBuffer) usize {
 # ---
 # d:   the device
 # b:   the buffer
-# ret: the address, or no_device_address when renderer_limits'
-#      buffer_device_address is false
+# ret: the address, or no_device_address when the device was not created with
+#      Feature.buffer_device_address, which the app asks for in
+#      Requirements.features or wanted
 pub fun storage_buffer_address(d: *Device, b: *StorageBuffer) res[u64, Error] {
     if (d == nil || !d.ready) { ret res[u64, Error].err{Error.uninitialized{Stage.upload{}}}; }
     if (b == nil || !b.ready) { ret res[u64, Error].err{Error.buffer{BufferError.empty{}}}; }
-    if (!d.vk.limits.buffer_device_address) {
+    if (!features_has(d.vk.limits.features, Feature.buffer_device_address{})) {
         ret res[u64, Error].err{Error.buffer{BufferError.no_device_address{}}};
     }
     var info: vk.BufferDeviceAddressInfo;

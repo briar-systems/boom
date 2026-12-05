@@ -12,6 +12,13 @@
 # Each embed is 4-byte aligned to state Vulkan's word-read contract, not to fix
 # an observed bug.
 
+use boom.graphics.feature.Feature;
+use boom.graphics.feature.FeatureSet;
+use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.features_enabled;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_with;
+use boom.graphics.feature.module_unlicensed;
 use boom.graphics.spirvread.CAP_SHADER;
 use boom.graphics.spirvread.Capabilities;
 use boom.graphics.spirvread.DEC_NON_WRITABLE;
@@ -106,6 +113,17 @@ test spirv__modules_whole_and_shader_capability_only {
     ret 0;
 }
 
+test spirv__modules_need_only_vulkan_1_0 {
+    # what the smallest device is created with allows every module boom ships
+    val core: FeatureSet = features_enabled(features_with(features_none(), Feature.core_1_0{}), features_none());
+    if (refused_by(?LIT_FRAG_SPV[0], $length_of(LIT_FRAG_SPV), core))         { ret 1; }
+    if (refused_by(?MESH_VERT_SPV[0], $length_of(MESH_VERT_SPV), core))       { ret 2; }
+    if (refused_by(?SKINNED_VERT_SPV[0], $length_of(SKINNED_VERT_SPV), core)) { ret 3; }
+    if (refused_by(?UI_VERT_SPV[0], $length_of(UI_VERT_SPV), core))           { ret 4; }
+    if (refused_by(?UI_FRAG_SPV[0], $length_of(UI_FRAG_SPV), core))           { ret 5; }
+    ret 0;
+}
+
 test spirv__stages_declare_exactly_bound_bindings {
     # A binding the set layout does not declare is a descriptor the shader reads
     # and nothing wrote. This is the check that caught the layout stopping at
@@ -169,6 +187,13 @@ test spirv__uniform_blocks_match_cpu_records {
     if (!block_is(?LIT_FRAG_SPV[0], $length_of(LIT_FRAG_SPV), 2,
         1, $size_of(TintUniforms))) { ret 4; }
     ret 0;
+}
+
+# whether a module is refused against what a device was created with
+#[testing]
+fun refused_by(m: *u8, len: usize, s: FeatureSet) bool {
+    val u: opt[Unlicensed] = module_unlicensed(m, len, s);
+    ret sel u.some;
 }
 
 # Whether a module declares exactly the given subset of set_layout_full.

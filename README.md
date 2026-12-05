@@ -454,14 +454,31 @@ or read texel by texel at `IMAGE_BASE` (16) plus its place in the list, and a
 sampled one at `SAMPLED_BASE` (20) plus its place, up to `MAX_IMAGE_BINDINGS`
 and `MAX_SAMPLED_BINDINGS`.
 
-**A device feature a game's shaders need is one it requires.** boom creates
-the device with every optional feature off, except `bufferDeviceAddress`
-where the device offers it, so a stage that declares a capability past
-`Shader` names its feature in the `Requirements` it passes to
-`renderer_init_requiring`. A device lacking it is never picked, and
-`renderer_limits` reports what the device was created with. A stage using
+**A device feature a game's shaders need is one it asks for.** boom creates
+the device with every optional feature off but those the game asks for and
+the device offers. `Requirements.features` holds the ones it cannot run
+without, so a device lacking one is never picked, and `Requirements.wanted`
+the ones it uses where offered, which filter nothing. `renderer_limits`
+reports the set the device was created with as `features`. A stage using
 64-bit integers is built for a SPIR-V target whose `ext` holds `"Int64"`, and
-the game sets `req.shader_int64 = true` on `requirements_none()`.
+the game asks for its feature:
+
+```mach
+var req: gfx.Requirements = gfx.requirements_none();
+req.features = gfx.features_with(req.features, gfx.Feature.shader_int64{});
+gfx.renderer_init_requiring(?r, ?w, gfx.PresentMode.vsync{}, req);
+```
+
+A stage reaching buffers by address (`storage_buffer_address`) asks for
+`Feature.buffer_device_address` the same way, in `features` or, to run on a
+device without it, in `wanted` with a check of
+`gfx.features_has(lim.features, gfx.Feature.buffer_device_address{})`. Every
+module boom is handed is checked against that set before any driver sees it:
+one declaring a capability the device was not created with a feature for, such
+as `Int64` without `shaderInt64`, is refused with `ShaderError.capability`,
+whose `Unlicensed` carries the capability (`capability_name`) and the
+`Feature` that would allow it. The features boom knows, the capabilities each
+allows and how a new one is declared are in `boom.graphics.feature`.
 
 ```mach
 # once
