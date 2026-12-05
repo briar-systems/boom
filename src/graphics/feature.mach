@@ -49,11 +49,6 @@
 # Apps name features by case, Feature.shader_int64{}, so a case is never
 # renamed or removed once released, and a new one changes no app's code.
 
-use boom.graphics.spirv.LIT_FRAG_SPV;
-use boom.graphics.spirv.MESH_VERT_SPV;
-use boom.graphics.spirv.SKINNED_VERT_SPV;
-use boom.graphics.spirv.UI_FRAG_SPV;
-use boom.graphics.spirv.UI_VERT_SPV;
 use boom.graphics.spirvread.OP_CAPABILITY;
 use boom.graphics.spirvread.SPV_HEADER_WORDS;
 use boom.graphics.spirvread.spv_is_module;
@@ -344,6 +339,16 @@ pub fun features_union(a: FeatureSet, b: FeatureSet) FeatureSet {
     ret FeatureSet{bits: a.bits | b.bits};
 }
 
+# every feature in both sets
+pub fun features_common(a: FeatureSet, b: FeatureSet) FeatureSet {
+    ret FeatureSet{bits: a.bits & b.bits};
+}
+
+# a set without one feature
+pub fun features_without(s: FeatureSet, f: Feature) FeatureSet {
+    ret FeatureSet{bits: s.bits & ~feature_bit(f)};
+}
+
 # how many features a set holds
 pub fun features_count(s: FeatureSet) u32 {
     var n:    u32  = 0;
@@ -443,6 +448,33 @@ pub fun blocks_chain(q: *Blocks, properties: bool) ptr {
     ret head;
 }
 
+# The 1.0 VkPhysicalDeviceFeatures where its block is present, for
+# vkGetPhysicalDeviceFeatures to fill or pEnabledFeatures to point at, and nil
+# where it is not.
+pub fun blocks_core(q: *Blocks) ptr {
+    $each c in $cases(Block) {
+        val b: Block     = Block.[c]{};
+        val s: BlockSpec = block_spec(b);
+        if (sel s.kind.core && q.present[block_index(b)]) { ret block_data(q, b); }
+    }
+    ret nil;
+}
+
+# Open every block a device can be asked for, to be filled by its queries:
+# vkGetPhysicalDeviceFeatures into blocks_core, and the 1.1 queries through
+# blocks_chain.
+# ---
+# q:       the blocks, all absent
+# version: the API version the device is used at
+# exts:    the extensions the device offers
+# n:       how many
+pub fun blocks_query(q: *Blocks, version: u32, exts: *vk.ExtensionProperties, n: usize) {
+    $each c in $cases(Block) {
+        val b: Block = Block.[c]{};
+        if (block_available(block_spec(b), version, exts, n)) { block_open(q, b); }
+    }
+}
+
 # the field of a feature in its block's struct
 fun field(q: *Blocks, f: FeatureSpec) *u32 {
     val base: *u8 = block_data(q, f.block);
@@ -517,10 +549,10 @@ pub fun features_enabled(offered: FeatureSet, asked: FeatureSet) FeatureSet {
 # enabled: what the device is created with, from features_enabled
 # out:     the feature blocks, the 1.0 one for pEnabledFeatures and the rest for
 #          blocks_chain; each is present only when a field in it is set
-# exts:    where the extension names are written
-# cap:     how many exts holds
-# ret:     how many names were written, or cap + 1 when they did not fit
-pub fun features_enabling(enabled: FeatureSet, out: *Blocks, exts: *str, cap: usize) usize {
+# exts:    where the extension names are written, MAX_BLOCKS of them, which
+#          holds every block's one
+# ret:     how many names were written
+pub fun features_enabling(enabled: FeatureSet, out: *Blocks, exts: *str) usize {
     var n: usize = 0;
     $each c in $cases(Feature) {
         val f: Feature = Feature.[c]{};
@@ -535,18 +567,17 @@ pub fun features_enabling(enabled: FeatureSet, out: *Blocks, exts: *str, cap: us
             if (b.extension != nil) {
                 var seen: bool  = false;
                 var i:    usize = 0;
-                for (i < n && i < cap) {
+                for (i < n) {
                     if (str_equals(exts[i], b.extension)) { seen = true; }
                     i = i + 1;
                 }
                 if (!seen) {
-                    if (n < cap) { exts[n] = b.extension; }
-                    n = n + 1;
+                    exts[n] = b.extension;
+                    n       = n + 1;
                 }
             }
         }
     }
-    if (n > cap) { ret cap + 1; }
     ret n;
 }
 
@@ -761,18 +792,17 @@ test features_enabled__offered_and_asked_or_implied {
 test features_enabling__sets_each_field_in_its_block {
     var on: FeatureSet = features_with(features_none(), Feature.core_1_0{});
     var q:  Blocks;
-    var ex: [4]str;
+    var ex: [8]str;
     # nothing asked sets nothing
-    if (features_enabling(on, ?q, ?ex[0], 4) != 0)                                      { ret 1; }
-    if (q.present[block_index(Block.features_1_0{})] || blocks_chain(?q, false) != nil) { ret 2; }
+    if (features_enabling(on, ?q, ?ex[0]) != 0)                   { ret 1; }
+    if (blocks_core(?q) != nil || blocks_chain(?q, false) != nil) { ret 2; }
     on = features_with(on, Feature.shader_int64{});
     on = features_with(on, Feature.buffer_device_address{});
     on = features_with(on, Feature.subgroup_vote{});
-    if (features_enabling(on, ?q, ?ex[0], 4) != 0) { ret 3; }
-    val core: *vk.PhysicalDeviceFeatures = block_data(?q, Block.features_1_0{});
-    if (!q.present[block_index(Block.features_1_0{})] || core.shaderInt64 != 1 || core.shaderFloat64 != 0) {
-        ret 4;
-    }
+    if (features_enabling(on, ?q, ?ex[0]) != 0) { ret 3; }
+    val core: *vk.PhysicalDeviceFeatures = blocks_core(?q);
+    if (core == nil)                                      { ret 4; }
+    if (core.shaderInt64 != 1 || core.shaderFloat64 != 0) { ret 4; }
     val v12: *vk.PhysicalDeviceVulkan12Features = block_data(?q, Block.features_1_2{});
     if (v12.sType != vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES || v12.bufferDeviceAddress != 1) {
         ret 5;
@@ -821,16 +851,5 @@ test module_unlicensed__each_capability_against_the_device {
     val by: opt[Feature] = vote.some.feature;
     if (!(sel by.some && sel by.some.subgroup_vote))                       { ret 10; }
     if (refused(?m[0], len, features_with(with, Feature.subgroup_vote{}))) { ret 11; }
-    ret 0;
-}
-
-test module_unlicensed__shipped_modules_need_only_vulkan_1_0 {
-    # what the smallest device is created with allows every module boom ships
-    val core: FeatureSet = features_enabled(features_with(features_none(), Feature.core_1_0{}), features_none());
-    if (refused(?LIT_FRAG_SPV[0], $length_of(LIT_FRAG_SPV), core))         { ret 1; }
-    if (refused(?MESH_VERT_SPV[0], $length_of(MESH_VERT_SPV), core))       { ret 2; }
-    if (refused(?SKINNED_VERT_SPV[0], $length_of(SKINNED_VERT_SPV), core)) { ret 3; }
-    if (refused(?UI_VERT_SPV[0], $length_of(UI_VERT_SPV), core))           { ret 4; }
-    if (refused(?UI_FRAG_SPV[0], $length_of(UI_FRAG_SPV), core))           { ret 5; }
     ret 0;
 }

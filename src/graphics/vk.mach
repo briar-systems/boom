@@ -29,7 +29,18 @@ use boom.graphics.extension.EXT_MEMORY_BUDGET_EXTENSION_NAME;
 use boom.graphics.extension.KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
 use boom.graphics.extension.Offered;
 use boom.graphics.extension.offered_from;
-use boom.graphics.extension.offered_none;
+use boom.graphics.feature.API_VERSION_1_0;
+use boom.graphics.feature.API_VERSION_1_1;
+use boom.graphics.feature.API_VERSION_1_2;
+use boom.graphics.feature.API_VERSION_1_3;
+use boom.graphics.feature.Blocks;
+use boom.graphics.feature.MAX_BLOCKS;
+use boom.graphics.feature.blocks_chain;
+use boom.graphics.feature.blocks_core;
+use boom.graphics.feature.blocks_query;
+use boom.graphics.feature.features_enabling;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_offered;
 use boom.graphics.limits.Limits;
 use boom.graphics.limits.Reported;
 use boom.graphics.limits.limits_from;
@@ -70,15 +81,6 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use vk.lib.vk;
-
-# Packed API versions, as (major << 22) | (minor << 12) | patch.
-#
-# Defined here because mach-vk generates declarations from the registry and the
-# version macros are not declarations.
-val API_VERSION_1_0: u32 = 0x00400000;
-val API_VERSION_1_1: u32 = 0x00401000;
-val API_VERSION_1_2: u32 = 0x00402000;
-val API_VERSION_1_3: u32 = 0x00403000;
 
 # The portability enumeration extension, and the instance flag that opts into
 # it. The device-level portability subset is boom.graphics.extension's.
@@ -434,9 +436,14 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
         ret err[Error].err{vk_failed(VkCall.enumerate_physical_devices{}, listed)};
     }
 
+    var a:    allo.Allocator;
+    val made: err[allo.Error] = page.make(?a);
+    if (sel made.err) { ret err[Error].err{Error.alloc{made.err}}; }
+
     var props:    [16]vk.PhysicalDeviceProperties;
     var families: [16]Families;
     var versions: [16]u32;
+    var offered:  [16]Offered;
     var reported: [16]Reported;
     var cands:    [16]Candidate;
     var i:        u32 = 0;
@@ -445,18 +452,22 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
         families[i] = find_families(v, devices[i]);
         versions[i] = v.api_version;
         if (props[i].apiVersion < versions[i]) { versions[i] = props[i].apiVersion; }
+        val listed: res[Extensions, Error] = extensions_of(devices[i], ?a);
+        if (sel listed.err) { ret err[Error].err{listed.err}; }
+        var exts: Extensions = listed.ok;
+        offered[i]  = offered_from(exts.list, exts.n);
         reported[i] = report(devices[i], versions[i], families[i].timestamp_bits,
-            device_type_from(props[i].deviceType));
+            device_type_from(props[i].deviceType), exts.list, exts.n);
+        extensions_free(?exts, ?a);
         var c: Candidate;
-        c.name                  = ?props[i].deviceName[0];
-        c.device_type           = device_type_from(props[i].deviceType);
-        c.capable               = sel families[i].graphics.some && sel families[i].present.some;
-        c.api_version           = versions[i];
-        c.buffer_device_address = reported[i].buffer_device_address;
-        c.timestamp_valid_bits  = reported[i].timestamp_bits;
-        c.shader_int64          = reported[i].shader_int64;
-        cands[i]                = c;
-        i                       = i + 1;
+        c.name                 = ?props[i].deviceName[0];
+        c.device_type          = device_type_from(props[i].deviceType);
+        c.capable              = sel families[i].graphics.some && sel families[i].present.some;
+        c.api_version          = versions[i];
+        c.timestamp_valid_bits = reported[i].timestamp_bits;
+        c.features             = reported[i].features;
+        cands[i]               = c;
+        i                      = i + 1;
     }
 
     # a name longer than any device's cannot be part of one
@@ -481,9 +492,7 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
     v.info        = describe(devices[k], ?props[k], versions[k]);
     v.memory_heap = more.local_heap.index;
 
-    val offered: res[Offered, Error] = offered_on(devices[k]);
-    if (sel offered.err) { ret err[Error].err{offered.err}; }
-    v.extensions = offered.ok;
+    v.extensions = offered[k];
     # the budget is read through vkGetPhysicalDeviceMemoryProperties2, core in 1.1
     if (v.api_version < API_VERSION_1_1) { v.extensions.memory_budget = false; }
     # a picked device is capable, so both are set
@@ -492,35 +501,53 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
     ret err[Error].ok{};
 }
 
-# The optional extensions a device offers.
+# the extensions one device offers, in an allocation extensions_free returns
+# ---
+# list: the extensions, nil when there are none
+# n:    how many were read
+# cap:  how many the allocation holds
+rec Extensions {
+    list: *vk.ExtensionProperties;
+    n:    usize;
+    cap:  usize;
+}
+
+# The extensions a device offers, which say both which optional extensions boom
+# enables and which extension feature blocks it can be asked for.
 #
 # The list is as long as the driver makes it, past two hundred on a desktop
 # GPU, so it is read into an allocation sized by the count rather than a fixed
 # array that could drop the one asked about. A list that grew between the two
 # calls reads as incomplete, and what fit is all a device is judged by.
-fun offered_on(d: vk.PhysicalDevice) res[Offered, Error] {
-    var count:   u32 = 0;
-    val counted: i32 = vk.vkEnumerateDeviceExtensionProperties(d, nil, ?count, nil);
+fun extensions_of(d: vk.PhysicalDevice, a: *allo.Allocator) res[Extensions, Error] {
+    var e:       Extensions = Extensions{list: nil, n: 0, cap: 0};
+    var count:   u32        = 0;
+    val counted: i32        = vk.vkEnumerateDeviceExtensionProperties(d, nil, ?count, nil);
     if (!enumerated(counted)) {
-        ret res[Offered, Error].err{vk_failed(VkCall.enumerate_device_extensions{}, counted)};
+        ret res[Extensions, Error].err{vk_failed(VkCall.enumerate_device_extensions{}, counted)};
     }
-    if (count == 0) { ret res[Offered, Error].ok{offered_none()}; }
+    if (count == 0) { ret res[Extensions, Error].ok{e}; }
 
-    var a:    allo.Allocator;
-    val made: err[allo.Error] = page.make(?a);
-    if (sel made.err) { ret res[Offered, Error].err{Error.alloc{made.err}}; }
-    val got: res[*vk.ExtensionProperties, allo.Error] = allo.allocate[vk.ExtensionProperties](?a, count::usize);
-    if (sel got.err) { ret res[Offered, Error].err{Error.alloc{got.err}}; }
+    val got: res[*vk.ExtensionProperties, allo.Error] = allo.allocate[vk.ExtensionProperties](a, count::usize);
+    if (sel got.err) { ret res[Extensions, Error].err{Error.alloc{got.err}}; }
+    e.list = got.ok;
+    e.cap  = count::usize;
 
-    var n:      u32     = count;
-    val listed: i32     = vk.vkEnumerateDeviceExtensionProperties(d, nil, ?n, got.ok);
-    var o:      Offered = offered_none();
-    if (enumerated(listed)) { o = offered_from(got.ok, n::usize); }
-    allo.deallocate[vk.ExtensionProperties](?a, got.ok, count::usize);
+    var n:      u32 = count;
+    val listed: i32 = vk.vkEnumerateDeviceExtensionProperties(d, nil, ?n, e.list);
     if (!enumerated(listed)) {
-        ret res[Offered, Error].err{vk_failed(VkCall.enumerate_device_extensions{}, listed)};
+        extensions_free(?e, a);
+        ret res[Extensions, Error].err{vk_failed(VkCall.enumerate_device_extensions{}, listed)};
     }
-    ret res[Offered, Error].ok{o};
+    e.n = n::usize;
+    ret res[Extensions, Error].ok{e};
+}
+
+fun extensions_free(e: *Extensions, a: *allo.Allocator) {
+    if (e.list != nil) { allo.deallocate[vk.ExtensionProperties](a, e.list, e.cap); }
+    e.list = nil;
+    e.n    = 0;
+    e.cap  = 0;
 }
 
 # The budget and usage of the largest device-local heap, read now.
@@ -581,21 +608,40 @@ fun describe(d: vk.PhysicalDevice, props: *vk.PhysicalDeviceProperties, version:
 # where the version it would be used at has them.
 #
 # Its device-local heap comes from the 1.0 memory properties, so every device
-# reports one, and shaderInt64 from the 1.0 features, so every device says
-# whether it offers it.
+# reports one. Its features are every block of boom.graphics.feature the device
+# can be asked for at that version and with the extensions it offers: the 1.0
+# features on their own, then one 1.1 query for the chained feature structs and
+# one for the property structs. A feature whose block is past the version, such
+# as bufferDeviceAddress below 1.2, is not offered, so a 1.1 device offering
+# only VK_KHR_buffer_device_address reports none.
 #
-# maxMemoryAllocationSize is maintenance3's, core in 1.1. bufferDeviceAddress is
-# only asked for at 1.2, where it is core: boom enables it as a 1.2 feature, not
-# through VK_KHR_buffer_device_address, so a 1.1 device offering only the
-# extension reports none.
-fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceType) Reported {
+# maxMemoryAllocationSize is maintenance3's, core in 1.1.
+fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceType,
+    exts: *vk.ExtensionProperties, n: usize) Reported {
     var mem: vk.PhysicalDeviceMemoryProperties;
     vk.vkGetPhysicalDeviceMemoryProperties(d, ?mem);
     var more: Reported = Reported{timestamp_bits: timestamp_bits, max_memory_allocation_size: 0,
-        local_heap: local_heap_from(?mem, t), buffer_device_address: false, shader_int64: false};
-    var features: vk.PhysicalDeviceFeatures;
-    vk.vkGetPhysicalDeviceFeatures(d, ?features);
-    more.shader_int64 = features.shaderInt64 != 0;
+        local_heap: local_heap_from(?mem, t), features: features_none()};
+
+    var q: Blocks;
+    blocks_query(?q, version, exts, n);
+    val core: *vk.PhysicalDeviceFeatures = blocks_core(?q);
+    if (core != nil) { vk.vkGetPhysicalDeviceFeatures(d, core); }
+    val chained: ptr = blocks_chain(?q, false);
+    if (chained != nil) {
+        var f2: vk.PhysicalDeviceFeatures2;
+        f2.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = chained;
+        vk.vkGetPhysicalDeviceFeatures2(d, ?f2);
+    }
+    val properties: ptr = blocks_chain(?q, true);
+    if (properties != nil) {
+        var pp: vk.PhysicalDeviceProperties2;
+        pp.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        pp.pNext = properties;
+        vk.vkGetPhysicalDeviceProperties2(d, ?pp);
+    }
+    more.features = features_offered(?q, version);
     if (version < API_VERSION_1_1) { ret more; }
 
     var m3: vk.PhysicalDeviceMaintenance3Properties;
@@ -607,19 +653,6 @@ fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceTyp
     p2.pNext = (?m3)::ptr;
     vk.vkGetPhysicalDeviceProperties2(d, ?p2);
     more.max_memory_allocation_size = m3.maxMemoryAllocationSize;
-
-    if (version < API_VERSION_1_2) { ret more; }
-    var bda: vk.PhysicalDeviceBufferDeviceAddressFeatures;
-    bda.sType                            = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
-    bda.pNext                            = nil;
-    bda.bufferDeviceAddress              = 0;
-    bda.bufferDeviceAddressCaptureReplay = 0;
-    bda.bufferDeviceAddressMultiDevice   = 0;
-    var f2: vk.PhysicalDeviceFeatures2;
-    f2.sType = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    f2.pNext = (?bda)::ptr;
-    vk.vkGetPhysicalDeviceFeatures2(d, ?f2);
-    more.buffer_device_address = bda.bufferDeviceAddress != 0;
     ret more;
 }
 
@@ -705,11 +738,12 @@ fun create_device(v: *Vk) err[Error] {
     # The device extension list, fixed for the same reason the instance's is.
     # Every entry is decided here rather than reported by anything, so the bound
     # is not a guess: swapchain always, then each optional extension in
-    # boom.graphics.extension that the device offers, and eight so that the
-    # next one to be needed is a line rather than a resize. What does not go
-    # here is one boom asks for regardless of the device, for the reason the
-    # features paragraph below gives about optional things.
-    var enabled:       [8]*u8;
+    # boom.graphics.extension that the device offers, eight so that the next one
+    # to be needed is a line rather than a resize, and one for each feature
+    # block, which names at most one extension. What does not go here is one
+    # boom asks for regardless of the device, for the reason the features
+    # paragraph below gives about optional things.
+    var enabled:       [16]*u8;
     var enabled_count: u32 = 0;
     enabled[enabled_count] = vk.KHR_SWAPCHAIN_EXTENSION_NAME;
     enabled_count          = enabled_count + 1;
@@ -734,10 +768,13 @@ fun create_device(v: *Vk) err[Error] {
         enabled_count          = enabled_count + 1;
     }
 
-    # NO OPTIONAL FEATURES, AND THAT IS A CLAIM ABOUT THE SHADERS. A device is
-    # created with every optional feature off, and using one that was not
-    # enabled is invalid usage a driver may honour anyway, so a shader that
-    # quietly needs one is a bug that only appears on someone else's machine.
+    # NO OPTIONAL FEATURE THE APP DID NOT ASK FOR, AND THAT IS A CLAIM ABOUT THE
+    # SHADERS. A device is created with every optional feature off but those in
+    # v.limits.features, and using one that was not enabled is invalid usage a
+    # driver may honour anyway, so a shader that quietly needs one is a bug that
+    # only appears on someone else's machine. shader_module refuses a module
+    # declaring a capability those features do not license before any driver
+    # sees it.
     #
     # boom needed two for a while, both of them artefacts of how the skinned
     # stage was emitted rather than of anything it does: the palette index
@@ -748,32 +785,28 @@ fun create_device(v: *Vk) err[Error] {
     # boom.graphics.spirv reads every module's capabilities and fails on
     # anything past Shader, which is what keeps this honest without a GPU.
     #
-    # A feature that is genuinely needed goes here, requested by name and
-    # checked for support first. Handing back the supported set is legal and
-    # wrong: it hides what the engine depends on, so the first device missing
-    # something fails far from the reason. A feature an app's shaders need is
-    # one it names in Requirements, which keeps any device lacking it from
-    # being picked, and it is enabled here only then: v.limits says which were.
-    #
-    # bufferDeviceAddress is the one boom asks for unasked, and only where the
-    # device offers it: a game's shaders reach storage buffers through their
-    # addresses with it, and renderer_limits says whether they can. boom's own
-    # modules hold no address, so a device without it runs everything boom
-    # ships.
-    #
-    # shaderInt64 is enabled only when the app required it, for its own modules
-    # that declare Int64. boom's never do.
-    var bda: vk.PhysicalDeviceBufferDeviceAddressFeatures;
-    bda.sType                            = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
-    bda.pNext                            = nil;
-    bda.bufferDeviceAddress              = 1;
-    bda.bufferDeviceAddressCaptureReplay = 0;
-    bda.bufferDeviceAddressMultiDevice   = 0;
+    # A feature is never enabled because it is offered. Handing back the
+    # supported set is legal and wrong: it hides what the engine depends on, so
+    # the first device missing something fails far from the reason. A feature
+    # an app's shaders need is one it names in Requirements, which keeps any
+    # device lacking it from being picked, or one it wants, which is on where
+    # this device offers it. boom.graphics.feature turns that set into the
+    # structs and extension names created here: the 1.0 features as
+    # pEnabledFeatures, which a 1.0 device accepts, and every later feature
+    # struct chained in pNext, each holding only what was asked.
+    var on:        Blocks;
+    var ext_names: [MAX_BLOCKS]*u8;
+    val named:     usize = features_enabling(v.limits.features, ?on, ?ext_names[0]);
+    var e:         usize = 0;
+    for (e < named) {
+        enabled[enabled_count] = ext_names[e];
+        enabled_count          = enabled_count + 1;
+        e                      = e + 1;
+    }
 
     var dci: vk.DeviceCreateInfo;
-    dci.sType = vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = nil;
-    if (v.limits.buffer_device_address) { dci.pNext = (?bda)::ptr; }
+    dci.sType                   = vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext                   = blocks_chain(?on, false);
     dci.flags                   = 0;
     dci.queueCreateInfoCount    = qcount;
     dci.pQueueCreateInfos       = ?qci[0];
@@ -781,14 +814,7 @@ fun create_device(v: *Vk) err[Error] {
     dci.ppEnabledLayerNames     = nil;
     dci.enabledExtensionCount   = enabled_count;
     dci.ppEnabledExtensionNames = ?enabled[0];
-    dci.pEnabledFeatures        = nil;
-    # the 1.0 features, all off but what was required. pEnabledFeatures rather
-    # than a chained VkPhysicalDeviceFeatures2, which a 1.0 device lacks
-    var features: vk.PhysicalDeviceFeatures;
-    if (v.limits.shader_int64) {
-        features.shaderInt64 = 1;
-        dci.pEnabledFeatures = ?features;
-    }
+    dci.pEnabledFeatures        = blocks_core(?on);
 
     val built: i32 = vk.vkCreateDevice(v.physical, ?dci, nil, ?v.device);
     if (built != vk.SUCCESS) {

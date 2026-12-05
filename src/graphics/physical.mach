@@ -16,15 +16,15 @@
 # device ranks below one whose type says nothing.
 #
 # FEATURES BREAK TIES, THEY NEVER OUTRANK THE TYPE. boom requires no optional
-# feature: bufferDeviceAddress is enabled where offered and renderer_limits says
-# whether it was, so a device without it runs everything boom ships. Every other
-# optional feature is enabled only when the app requires it, so offering one the
-# app did not ask for buys nothing and breaks no tie. Letting a feature outrank
-# the type would hand a game the cpu device over a discrete GPU whose driver
-# stops at 1.1, which is the failure this ranking exists to stop.
-# So within one type a device offering bufferDeviceAddress is preferred, then
-# the higher API version it is used at, then enumeration order. A feature a game
-# cannot run without is a requirement it passes, never a place in this order.
+# feature, so a device without any runs everything boom ships, and a feature is
+# on only when the app asks for it (boom.graphics.feature). Offering one the app
+# did not ask for buys nothing and breaks no tie. Letting a feature outrank the
+# type would hand a game the cpu device over a discrete GPU whose driver stops
+# at 1.1, which is the failure this ranking exists to stop.
+# So within one type the device offering more of what the app wants
+# (Requirements.wanted) is preferred, then the higher API version it is used
+# at, then enumeration order. A feature a game cannot run without is a
+# requirement it passes, never a place in this order.
 #
 # An override wins over the ranking but not over the filters. BOOM_DEVICE names a
 # device by its index in enumeration order (as vulkaninfo numbers GPU0, GPU1)
@@ -36,6 +36,15 @@
 # replaced by the ranking's pick.
 
 use boom.graphics.error.DeviceError;
+use boom.graphics.feature.Feature;
+use boom.graphics.feature.FeatureSet;
+use boom.graphics.feature.features_common;
+use boom.graphics.feature.features_count;
+use boom.graphics.feature.features_has;
+use boom.graphics.feature.features_missing;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_with;
+use boom.graphics.feature.features_without;
 use boom.graphics.require.Requirement;
 use boom.graphics.require.Requirements;
 use boom.graphics.require.requirements_none;
@@ -120,33 +129,30 @@ pub rec DeviceInfo {
 
 # what selection needs to know about one enumerated device
 # ---
-# name:                  the device's name
-# device_type:           what kind of device it is
-# capable:               whether it can draw with compute and present to the
-#                        surface
-# api_version:           the version it would be used at
-# buffer_device_address: whether it offers bufferDeviceAddress
-# timestamp_valid_bits:  the timestampValidBits of the queue family boom would
-#                        record frames on, zero when it writes none
-# shader_int64:          whether it offers shaderInt64
+# name:                 the device's name
+# device_type:          what kind of device it is
+# capable:              whether it can draw with compute and present to the
+#                       surface
+# api_version:          the version it would be used at
+# timestamp_valid_bits: the timestampValidBits of the queue family boom would
+#                       record frames on, zero when it writes none
+# features:             the features it offers at that version
 pub rec Candidate {
-    name:                  str;
-    device_type:           DeviceType;
-    capable:               bool;
-    api_version:           u32;
-    buffer_device_address: bool;
-    timestamp_valid_bits:  u32;
-    shader_int64:          bool;
+    name:                 str;
+    device_type:          DeviceType;
+    capable:              bool;
+    api_version:          u32;
+    timestamp_valid_bits: u32;
+    features:             FeatureSet;
 }
 
 # the first requirement a device does not meet, in Requirements' field order
+# and the features in the table's
 pub fun unmet(req: *Requirements, c: *Candidate) opt[Requirement] {
-    if (c.api_version < req.api_version) { ret opt[Requirement].some{Requirement.api_version{}}; }
-    if (req.buffer_device_address && !c.buffer_device_address) {
-        ret opt[Requirement].some{Requirement.buffer_device_address{}};
-    }
+    if (c.api_version < req.api_version)               { ret opt[Requirement].some{Requirement.api_version{}}; }
     if (req.timestamps && c.timestamp_valid_bits == 0) { ret opt[Requirement].some{Requirement.timestamps{}}; }
-    if (req.shader_int64 && !c.shader_int64)           { ret opt[Requirement].some{Requirement.shader_int64{}}; }
+    val missing: opt[Feature] = features_missing(req.features, c.features);
+    if (sel missing.some) { ret opt[Requirement].some{Requirement.feature{missing.some}}; }
     ret opt[Requirement].none{};
 }
 
@@ -220,9 +226,9 @@ pub fun pick_device(c: *Candidate, n: usize, o: Override, req: *Requirements) re
     var i:       usize = 0;
     for (i < n) {
         if (c[i].capable) {
-            if (outranks(c, i, capable, n, o)) { capable = i; }
+            if (outranks(c, i, capable, n, o, req)) { capable = i; }
             val missing: opt[Requirement] = unmet(req, ?c[i]);
-            if (sel missing.none && outranks(c, i, best, n, o)) { best = i; }
+            if (sel missing.none && outranks(c, i, best, n, o, req)) { best = i; }
         }
         i = i + 1;
     }
@@ -234,10 +240,10 @@ pub fun pick_device(c: *Candidate, n: usize, o: Override, req: *Requirements) re
 
 # whether candidate i displaces the best so far, n when there is none yet. the
 # device-select layer's order is taken as it stands, so the first one holds
-fun outranks(c: *Candidate, i: usize, so_far: usize, n: usize, o: Override) bool {
+fun outranks(c: *Candidate, i: usize, so_far: usize, n: usize, o: Override, req: *Requirements) bool {
     if (so_far == n)       { ret true; }
     if (sel o.enumeration) { ret false; }
-    ret better(?c[i], ?c[so_far]);
+    ret better(?c[i], ?c[so_far], req.wanted);
 }
 
 # a device an override named, refused when it cannot draw and present or
@@ -249,13 +255,16 @@ fun named(c: *Candidate, i: usize, req: *Requirements) res[usize, DeviceError] {
     ret res[usize, DeviceError].ok{i};
 }
 
-# whether a outranks b: type first, then the features it offers, then version.
-# a tie is not better, so the earlier device in the enumeration keeps it
-fun better(a: *Candidate, b: *Candidate) bool {
+# whether a outranks b: type first, then how many wanted features it offers,
+# then version. a tie is not better, so the earlier device in the enumeration
+# keeps it
+fun better(a: *Candidate, b: *Candidate, wanted: FeatureSet) bool {
     val ra: u32 = type_rank(a.device_type);
     val rb: u32 = type_rank(b.device_type);
-    if (ra != rb)                                           { ret ra < rb; }
-    if (a.buffer_device_address != b.buffer_device_address) { ret a.buffer_device_address; }
+    if (ra != rb) { ret ra < rb; }
+    val wa: u32 = features_count(features_common(a.features, wanted));
+    val wb: u32 = features_count(features_common(b.features, wanted));
+    if (wa != wb) { ret wa > wb; }
     ret a.api_version > b.api_version;
 }
 
@@ -279,9 +288,13 @@ fun fold(c: u8) u8 {
     ret c;
 }
 
+# a candidate offering what the version implies and shaderInt64, and
+# bufferDeviceAddress when bda says so
 fun cand(name: str, t: DeviceType, capable: bool, version: u32, bda: bool) Candidate {
-    ret Candidate{name: name, device_type: t, capable: capable, api_version: version,
-        buffer_device_address: bda, timestamp_valid_bits: 64, shader_int64: true};
+    var f: FeatureSet = features_with(features_with(features_none(), Feature.core_1_0{}), Feature.shader_int64{});
+    if (bda) { f = features_with(f, Feature.buffer_device_address{}); }
+    ret Candidate{name: name, device_type: t, capable: capable, api_version: version, timestamp_valid_bits: 64,
+        features: f};
 }
 
 fun picked(r: res[usize, DeviceError]) i64 {
@@ -314,20 +327,24 @@ test pick_device__ranks_by_type {
     ret 0;
 }
 
-test pick_device__features_break_ties_within_a_type {
-    var any: Requirements = requirements_none();
-    var c:   [4]Candidate;
+test pick_device__wanted_features_break_ties_within_a_type {
+    var any:  Requirements = requirements_none();
+    var want: Requirements = requirements_none();
+    want.wanted = features_with(want.wanted, Feature.buffer_device_address{});
+    var c: [4]Candidate;
     c[0] = cand("lavapipe", DeviceType.cpu{}, true, 0x00403000, true);
     c[1] = cand("old discrete", DeviceType.discrete{}, true, 0x00401000, false);
     c[2] = cand("new discrete", DeviceType.discrete{}, true, 0x00402000, false);
     c[3] = cand("addressing discrete", DeviceType.discrete{}, true, 0x00402000, true);
     # the feature never lifts the cpu device past a discrete one without it
-    if (picked(pick_device(?c[0], 2, Override.none{}, ?any)) != 1) { ret 1; }
-    if (picked(pick_device(?c[0], 3, Override.none{}, ?any)) != 2) { ret 2; }
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?any)) != 3) { ret 3; }
+    if (picked(pick_device(?c[0], 2, Override.none{}, ?want)) != 1) { ret 1; }
+    if (picked(pick_device(?c[0], 3, Override.none{}, ?want)) != 2) { ret 2; }
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?want)) != 3) { ret 3; }
+    # offering one the app did not ask for breaks no tie
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?any)) != 2) { ret 4; }
     # an exact tie keeps enumeration order
     c[2] = c[3];
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?any)) != 2) { ret 4; }
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?want)) != 2) { ret 5; }
     ret 0;
 }
 
@@ -363,68 +380,77 @@ fun refused_for(r: res[usize, DeviceError]) opt[Requirement] {
     ret opt[Requirement].some{r.err.unmet};
 }
 
+# whether a pick was refused for lacking one feature
+fun refused_feature(r: res[usize, DeviceError], f: Feature) bool {
+    val missing: opt[Requirement] = refused_for(r);
+    if (sel missing.none) { ret false; }
+    val req: Requirement = missing.some;
+    if (!(sel req.feature)) { ret false; }
+    ret features_has(features_with(features_none(), req.feature), f);
+}
+
 test pick_device__requirements_filter_before_ranking {
-    var c: [4]Candidate;
+    val bda: Feature = Feature.buffer_device_address{};
+    var c:   [4]Candidate;
     c[0] = cand("NVIDIA GeForce GTX 980", DeviceType.discrete{}, true, 0x00401000, false);
     c[1] = cand("Intel(R) UHD Graphics", DeviceType.integrated{}, true, 0x00403000, true);
     c[2] = cand("llvmpipe (LLVM 18.1.8, 256 bits)", DeviceType.cpu{}, true, 0x00403000, true);
     c[3] = cand("AMD Radeon", DeviceType.discrete{}, false, 0x00403000, true);
     var req: Requirements = requirements_none();
     if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 0) { ret 1; }
-    # a discrete device without addresses loses to an integrated one with them
-    req.buffer_device_address = true;
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 1) { ret 2; }
+    # a discrete device without addresses loses to an integrated one with them,
+    # and wanting them filters nothing
+    req.wanted = features_with(req.wanted, bda);
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 0) { ret 2; }
+    req.features = features_with(req.features, bda);
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 1) { ret 3; }
     req             = requirements_none();
     req.api_version = 0x00402000;
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 1) { ret 3; }
-    req.api_version = 0x00403000;
     if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 1) { ret 4; }
+    req.api_version = 0x00403000;
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 1) { ret 5; }
     # the device-select layer's order is filtered too
-    req.buffer_device_address = true;
-    if (picked(pick_device(?c[0], 4, Override.enumeration{}, ?req)) != 1) { ret 5; }
+    req.features = features_with(req.features, bda);
+    if (picked(pick_device(?c[0], 4, Override.enumeration{}, ?req)) != 1) { ret 6; }
     c[1].timestamp_valid_bits = 0;
     req.timestamps            = true;
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 2) { ret 6; }
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 2) { ret 7; }
 
     # none meets them: the error names what the ranking's pick lacks, in
     # Requirements' field order, and an incapable device is never the one named
     c[0].timestamp_valid_bits = 0;
     c[2].timestamp_valid_bits = 0;
     val version: opt[Requirement] = refused_for(pick_device(?c[0], 4, Override.none{}, ?req));
-    if (!(sel version.some))             { ret 7; }
-    if (!(sel version.some.api_version)) { ret 8; }
+    if (!(sel version.some))             { ret 8; }
+    if (!(sel version.some.api_version)) { ret 9; }
     req.api_version = 0;
-    val addr: opt[Requirement] = refused_for(pick_device(?c[0], 4, Override.none{}, ?req));
-    if (!(sel addr.some && sel addr.some.buffer_device_address)) { ret 9; }
-    req.buffer_device_address = false;
     val time: opt[Requirement] = refused_for(pick_device(?c[0], 4, Override.none{}, ?req));
     if (!(sel time.some && sel time.some.timestamps)) { ret 10; }
+    c[0].timestamp_valid_bits = 64;
+    if (!refused_feature(pick_device(?c[0], 4, Override.none{}, ?req), bda)) { ret 11; }
 
     # BOOM_DEVICE naming a device that lacks one is refused with the same error
-    req                       = requirements_none();
-    req.buffer_device_address = true;
-    val named_bda: opt[Requirement] = refused_for(pick_device(?c[0], 4, override_from("gtx", false), ?req));
-    if (!(sel named_bda.some && sel named_bda.some.buffer_device_address)) { ret 11; }
-    val by_index: opt[Requirement] = refused_for(pick_device(?c[0], 4, override_from("0", false), ?req));
-    if (!(sel by_index.some && sel by_index.some.buffer_device_address))         { ret 12; }
-    if (picked(pick_device(?c[0], 4, override_from("intel", false), ?req)) != 1) { ret 13; }
-    req               = requirements_none();
-    req.shader_int64  = true;
-    c[1].shader_int64 = false;
-    val named_int64: opt[Requirement] = refused_for(pick_device(?c[0], 4, override_from("intel", false), ?req));
-    if (!(sel named_int64.some && sel named_int64.some.shader_int64)) { ret 15; }
-    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 0)    { ret 16; }
+    req          = requirements_none();
+    req.features = features_with(req.features, bda);
+    if (!refused_feature(pick_device(?c[0], 4, override_from("gtx", false), ?req), bda)) { ret 12; }
+    if (!refused_feature(pick_device(?c[0], 4, override_from("0", false), ?req), bda))   { ret 13; }
+    if (picked(pick_device(?c[0], 4, override_from("intel", false), ?req)) != 1)         { ret 14; }
+    val int64: Feature = Feature.shader_int64{};
+    req           = requirements_none();
+    req.features  = features_with(req.features, int64);
+    c[1].features = features_without(c[1].features, int64);
+    if (!refused_feature(pick_device(?c[0], 4, override_from("intel", false), ?req), int64)) { ret 15; }
+    if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 0)                           { ret 16; }
     # it filters before the ranking too, and names itself when nothing meets it
-    c[0].shader_int64 = false;
+    c[0].features = features_without(c[0].features, int64);
     if (picked(pick_device(?c[0], 4, Override.none{}, ?req)) != 2) { ret 17; }
-    c[2].shader_int64 = false;
-    val int64: opt[Requirement] = refused_for(pick_device(?c[0], 4, Override.none{}, ?req));
-    if (!(sel int64.some && sel int64.some.shader_int64)) { ret 18; }
-    req.buffer_device_address = true;
+    c[2].features = features_without(c[2].features, int64);
+    if (!refused_feature(pick_device(?c[0], 4, Override.none{}, ?req), int64)) { ret 18; }
     # an incapable device is refused as incapable before its features are asked
-    c[3].buffer_device_address = false;
+    req.features  = features_with(req.features, bda);
+    c[3].features = features_none();
     val dead: res[usize, DeviceError] = pick_device(?c[0], 4, override_from("radeon", false), ?req);
-    if (!(sel dead.err && sel dead.err.device_incapable)) { ret 14; }
+    if (!(sel dead.err && sel dead.err.device_incapable)) { ret 19; }
     ret 0;
 }
 

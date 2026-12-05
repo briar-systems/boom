@@ -171,8 +171,9 @@ pub tag Capacity: u8 {
 # too_many:          a binding list longer than the device allows for its kind of call,
 #                    max_dispatch_bindings or max_draw_bindings; carries the count
 #                    asked for
-# no_device_address: a buffer's address asked of a device without
-#                    bufferDeviceAddress
+# no_device_address: a buffer's address asked of a device not created with
+#                    bufferDeviceAddress, because the app did not ask for
+#                    Feature.buffer_device_address or the device lacks it
 pub tag BufferError: u8 {
     empty;
     overrun:   u64;
@@ -465,7 +466,7 @@ fun buffer_message(e: BufferError) str {
     if (sel e.bindings)  { ret "a storage buffer in the binding list is missing or deleted"; }
     if (sel e.too_many)  { ret "more storage buffers bound than the device allows (see renderer_limits)"; }
     if (sel e.no_device_address) {
-        ret "this device gives buffers no device address (see renderer_limits)";
+        ret "the device was not created with bufferDeviceAddress: ask for Feature.buffer_device_address in Requirements";
     }
     ret "a write or copy exceeds the buffer";
 }
