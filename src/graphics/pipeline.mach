@@ -23,6 +23,9 @@ use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
+use boom.graphics.feature.FeatureSet;
+use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.module_unlicensed;
 use boom.graphics.image.format_features;
 use boom.graphics.limits.DRAW_STORAGE_BUFFERS;
 use boom.graphics.limits.IMAGE_BASE;
@@ -39,6 +42,7 @@ use boom.graphics.retire.Release;
 use boom.graphics.spirv.FRAGMENT_ENTRY;
 use boom.graphics.spirv.VERTEX_ENTRY;
 use boom.graphics.spirvread.spv_bindings_list;
+use boom.graphics.spirvread.spv_is_module;
 use boom.graphics.storage.FRAME_STORAGE_BINDING;
 use boom.graphics.vertex.COMP_F32;
 use boom.graphics.vertex.COMP_I16;
@@ -404,10 +408,12 @@ pub fun vertex_attributes(f: *VertexFormat, out: *vk.VertexInputAttributeDescrip
 #
 # The length must be a multiple of four: SPIR-V is a word stream, and a byte
 # count that is not word-aligned means the file is truncated or is not SPIR-V.
+#
+# EVERY MODULE ENTERS HERE, an app's and boom's own, so this is where its
+# capabilities are held to what the device was created with (module_allowed).
 pub fun shader_module(v: *Vk, spv: *u8, len: usize, out: *vk.ShaderModule) err[Error] {
-    if (len == 0 || (len % 4) != 0) {
-        ret err[Error].err{Error.shader{ShaderError.spirv_words{len}}};
-    }
+    val allowed: err[Error] = module_allowed(spv, len, v.limits.features);
+    if (sel allowed.err) { ret allowed; }
     var ci: vk.ShaderModuleCreateInfo;
     ci.sType    = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     ci.pNext    = nil;
@@ -418,6 +424,26 @@ pub fun shader_module(v: *Vk, spv: *u8, len: usize, out: *vk.ShaderModule) err[E
     if (rc != vk.SUCCESS) {
         ret err[Error].err{vk_failed(VkCall.create_shader_module{}, rc)};
     }
+    ret err[Error].ok{};
+}
+
+# Whether a device created with a set of features may take a module.
+#
+# A capability past what those features license is invalid usage a driver may
+# honour anyway, so a module declaring one works on one machine and fails on
+# another. It is refused here, before any driver sees it, naming the capability
+# and the feature that would allow it.
+# ---
+# spv:     the module's bytes
+# len:     its length in bytes
+# enabled: what the device was created with, renderer_limits' features
+# ret:     ok, spirv_words when it is not whole words, not_spirv when it lacks
+#          the SPIR-V header, or capability naming the first unlicensed one
+pub fun module_allowed(spv: *u8, len: usize, enabled: FeatureSet) err[Error] {
+    if (len == 0 || (len % 4) != 0) { ret err[Error].err{Error.shader{ShaderError.spirv_words{len}}}; }
+    if (!spv_is_module(spv, len))   { ret err[Error].err{Error.shader{ShaderError.not_spirv{}}}; }
+    val refused: opt[Unlicensed] = module_unlicensed(spv, len, enabled);
+    if (sel refused.some) { ret err[Error].err{Error.shader{ShaderError.capability{refused.some}}}; }
     ret err[Error].ok{};
 }
 
@@ -1044,9 +1070,15 @@ pub fun pipeline_release(p: *Pipeline, v: *Vk, how: Release) {
 # vertex input derivation, which are pure and are where a wrong answer reaches
 # the shader as silently wrong values rather than as an error.
 
+use boom.graphics.feature.Feature;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_with;
+use boom.graphics.feature.module_declaring;
 use boom.graphics.limits.Reported;
 use boom.graphics.limits.limits_from;
 use boom.graphics.limits.reported_none;
+use boom.graphics.require.Requirements;
+use boom.graphics.require.requirements_none;
 use boom.graphics.vertex.SEMANTIC_COLOR_0;
 use boom.graphics.vertex.SEMANTIC_POSITION;
 use boom.graphics.vertex.SEMANTIC_TEXCOORD_0;
@@ -1227,16 +1259,49 @@ test set_layout_at__keeps_gaps_and_refuses_past_table {
     ret 0;
 }
 
+# the capability and feature a module was refused for, or 0 when it was not
+#[testing]
+fun refused_capability(r: err[Error]) u32 {
+    if (sel r.ok)                       { ret 0; }
+    if (!(sel r.err.shader))            { ret 0; }
+    if (!(sel r.err.shader.capability)) { ret 0; }
+    val u: Unlicensed   = r.err.shader.capability;
+    val f: opt[Feature] = u.feature;
+    if (!(sel f.some && sel f.some.shader_int64)) { ret 0; }
+    ret u.capability;
+}
+
+test module_allowed__words_header_and_capabilities {
+    val core: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    var caps: [2]u32;
+    var m:    [64]u8;
+    caps[0] = 1;
+    caps[1] = 11;
+    val len: usize = module_declaring(?caps[0], 2, ?m);
+    # Int64 on a device created without shaderInt64 is refused naming both
+    if (refused_capability(module_allowed(?m[0], len, core)) != 11) { ret 1; }
+    val with: err[Error] = module_allowed(?m[0], len, features_with(core, Feature.shader_int64{}));
+    if (sel with.err) { ret 2; }
+    # bytes that are not a module never reach the capability check
+    val torn: err[Error] = module_allowed(?m[0], len - 2, core);
+    if (!(sel torn.err && (sel torn.err.shader && sel torn.err.shader.spirv_words))) { ret 3; }
+    m[0] = 0;
+    val other: err[Error] = module_allowed(?m[0], len, core);
+    if (!(sel other.err && (sel other.err.shader && sel other.err.shader.not_spirv))) { ret 4; }
+    ret 0;
+}
+
 test storage_set_bindings__each_stage_within_minimum {
     # at the specification's floor of four per stage, a compute stage sees all
     # four and a draw's vertex and fragment stages see two beside set 0's two
     var src: vk.PhysicalDeviceLimits;
     src.maxPerStageDescriptorStorageBuffers = 4;
     src.maxDescriptorSetStorageBuffers      = 24;
-    var none:     Reported = reported_none();
-    var l:        Limits   = limits_from(?src, ?none);
+    var none:     Reported     = reported_none();
+    var any:      Requirements = requirements_none();
+    var l:        Limits       = limits_from(?src, ?none, ?any);
     var bindings: [MAX_SET_BINDINGS]vk.DescriptorSetLayoutBinding;
-    val n:        usize    = storage_set_bindings(?l, ?bindings[0]);
+    val n:        usize        = storage_set_bindings(?l, ?bindings[0]);
     if (n != 4 + MAX_IMAGE_BINDINGS + MAX_SAMPLED_BINDINGS) { ret 1; }
     var vert: u32   = DRAW_STORAGE_BUFFERS;
     var frag: u32   = DRAW_STORAGE_BUFFERS;

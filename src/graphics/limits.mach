@@ -7,9 +7,20 @@
 #
 # Adding a limit is a field here and a line in limits_from, and a field in
 # Reported when it comes from beyond VkPhysicalDeviceLimits: every reader takes
-# the record whole, so nothing else moves.
+# the record whole, so nothing else moves. A device feature is not a limit
+# here: features is the set the device was created with, and a feature added to
+# boom.graphics.feature is reported in it with no change to this file.
 
+use boom.graphics.feature.Feature;
+use boom.graphics.feature.FeatureSet;
+use boom.graphics.feature.features_enabled;
+use boom.graphics.feature.features_has;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_union;
+use boom.graphics.feature.features_with;
 use boom.graphics.memory.LocalHeap;
+use boom.graphics.require.Requirements;
+use boom.graphics.require.requirements_none;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -114,13 +125,17 @@ pub val DRAW_STORAGE_BUFFERS: u32 = 2;
 #                                           device_local_heap_size takes a
 #                                           smaller share of it there, since the
 #                                           host lives in the same memory.
-# buffer_device_address:                    Whether the device was created with
-#                                           bufferDeviceAddress, core and
-#                                           optional in Vulkan 1.2. When it was,
+# features:                                 The device features the device was
+#                                           created with: those the app asked
+#                                           for in Requirements.features or
+#                                           wanted that it offers, and what its
+#                                           API version implies. A module may
+#                                           declare only the capabilities these
+#                                           license. With buffer_device_address
 #                                           every storage buffer has an address
 #                                           (storage_buffer_address) a shader
-#                                           reaches it through. When not, that
-#                                           call refuses with no_device_address.
+#                                           reaches it through. Ask with
+#                                           features_has.
 pub rec Limits {
     max_storage_buffer_range:            usize;
     max_compute_work_group_count:        [3]u32;
@@ -140,7 +155,7 @@ pub rec Limits {
     max_memory_allocation_size: u64;
     device_local_heap_size:     u64;
     unified_memory:             bool;
-    buffer_device_address:      bool;
+    features:                   FeatureSet;
 }
 
 # What a device reports beyond VkPhysicalDeviceLimits, gathered when it is
@@ -152,17 +167,22 @@ pub rec Limits {
 #                             the device does not report it
 # local_heap:                 the largest device-local heap, from the device's
 #                             memory properties
-# buffer_device_address:      whether bufferDeviceAddress is offered, and so
-#                             enabled
+# features:                   the features it offers at the version it is
+#                             used at
 pub rec Reported {
     timestamp_bits:             u32;
     max_memory_allocation_size: u64;
     local_heap:                 LocalHeap;
-    buffer_device_address:      bool;
+    features:                   FeatureSet;
 }
 
-# the limits a device reported
-pub fun limits_from(src: *vk.PhysicalDeviceLimits, more: *Reported) Limits {
+# the limits of a device created for what an app required
+# ---
+# src:     the device's VkPhysicalDeviceLimits
+# more:    what it reports beyond them
+# require: what the app asked for, which says which offered features are on
+# ret:     the limits
+pub fun limits_from(src: *vk.PhysicalDeviceLimits, more: *Reported, require: *Requirements) Limits {
     var l: Limits;
     l.max_storage_buffer_range            = src.maxStorageBufferRange::usize;
     l.max_compute_work_group_count[0]     = src.maxComputeWorkGroupCount[0];
@@ -190,15 +210,15 @@ pub fun limits_from(src: *vk.PhysicalDeviceLimits, more: *Reported) Limits {
     l.max_memory_allocation_size = more.max_memory_allocation_size;
     l.device_local_heap_size     = more.local_heap.size;
     l.unified_memory             = more.local_heap.unified;
-    l.buffer_device_address      = more.buffer_device_address;
+    l.features                   = features_enabled(more.features, features_union(require.features, require.wanted));
     ret l;
 }
 
 # what a device reports beyond its limits when it reports nothing: no
-# timestamps, no allocation limit, no device-local heap and no device addresses
+# timestamps, no allocation limit, no device-local heap and no optional features
 pub fun reported_none() Reported {
     ret Reported{timestamp_bits: 0, max_memory_allocation_size: 0,
-        local_heap: LocalHeap{index: 0, size: 0, unified: false}, buffer_device_address: false};
+        local_heap: LocalHeap{index: 0, size: 0, unified: false}, features: features_none()};
 }
 
 # a device's count less set 0's storage buffers, never wrapping below zero
@@ -229,33 +249,48 @@ test limits_from__carries_each_limit {
     src.maxPerStageDescriptorStorageBuffers = 8;
     src.maxDescriptorSetStorageBuffers      = 24;
     src.timestampPeriod                     = 1.5;
+    val bda:    Feature    = Feature.buffer_device_address{};
+    val int64:  Feature    = Feature.shader_int64{};
+    var offers: FeatureSet = features_with(features_with(features_none(), Feature.core_1_0{}), bda);
+    offers = features_with(offers, int64);
     var more: Reported = Reported{timestamp_bits: 36, max_memory_allocation_size: 4294967296,
-        local_heap: LocalHeap{index: 1, size: 8589934592, unified: true}, buffer_device_address: true};
-    val l: Limits = limits_from(?src, ?more);
-    if (l.max_storage_buffer_range != 134217728)         { ret 1; }
-    if (l.max_compute_work_group_count[0] != 65535)      { ret 2; }
-    if (l.max_compute_work_group_count[2] != 65533)      { ret 3; }
-    if (l.max_compute_work_group_invocations != 1024)    { ret 4; }
-    if (l.max_compute_work_group_size[2] != 64)          { ret 5; }
-    if (l.max_compute_shared_memory_size != 32768)       { ret 6; }
-    if (l.min_storage_buffer_offset_alignment != 16)     { ret 7; }
-    if (l.max_per_stage_descriptor_storage_buffers != 8) { ret 8; }
-    if (l.max_descriptor_set_storage_buffers != 24)      { ret 9; }
-    if (l.max_dispatch_bindings != 8)                    { ret 10; }
-    if (l.max_draw_bindings != 6)                        { ret 11; }
-    if (l.timestamp_valid_bits != 36)                    { ret 12; }
-    if (l.timestamp_period != 1.5)                       { ret 13; }
-    if (l.max_memory_allocation_size != 4294967296)      { ret 14; }
-    if (!l.buffer_device_address)                        { ret 15; }
-    if (l.device_local_heap_size != 8589934592)          { ret 18; }
-    if (!l.unified_memory)                               { ret 19; }
+        local_heap: LocalHeap{index: 1, size: 8589934592, unified: true}, features: offers};
+    var req: Requirements = requirements_none();
+    req.features = features_with(req.features, int64);
+    req.wanted   = features_with(req.wanted, bda);
+    val l: Limits = limits_from(?src, ?more, ?req);
+    if (l.max_storage_buffer_range != 134217728)                                           { ret 1; }
+    if (l.max_compute_work_group_count[0] != 65535)                                        { ret 2; }
+    if (l.max_compute_work_group_count[2] != 65533)                                        { ret 3; }
+    if (l.max_compute_work_group_invocations != 1024)                                      { ret 4; }
+    if (l.max_compute_work_group_size[2] != 64)                                            { ret 5; }
+    if (l.max_compute_shared_memory_size != 32768)                                         { ret 6; }
+    if (l.min_storage_buffer_offset_alignment != 16)                                       { ret 7; }
+    if (l.max_per_stage_descriptor_storage_buffers != 8)                                   { ret 8; }
+    if (l.max_descriptor_set_storage_buffers != 24)                                        { ret 9; }
+    if (l.max_dispatch_bindings != 8)                                                      { ret 10; }
+    if (l.max_draw_bindings != 6)                                                          { ret 11; }
+    if (l.timestamp_valid_bits != 36)                                                      { ret 12; }
+    if (l.timestamp_period != 1.5)                                                         { ret 13; }
+    if (l.max_memory_allocation_size != 4294967296)                                        { ret 14; }
+    if (!features_has(l.features, bda))                                                    { ret 15; }
+    if (l.device_local_heap_size != 8589934592)                                            { ret 18; }
+    if (!l.unified_memory)                                                                 { ret 19; }
+    if (!features_has(l.features, int64) || !features_has(l.features, Feature.core_1_0{})) { ret 21; }
+    # nothing the app did not ask for is reported where it is only offered,
+    # and nothing it asked for that the device lacks
+    var any:     Requirements = requirements_none();
+    val offered: Limits       = limits_from(?src, ?more, ?any);
+    if (features_has(offered.features, int64) || features_has(offered.features, bda)) { ret 22; }
+    if (!features_has(offered.features, Feature.core_1_0{}))                          { ret 23; }
     # a queue without timestamps reports none, whatever the device's period,
-    # and a device reporting nothing more has no addresses
+    # and a device reporting nothing more has no features
     var nothing: Reported = reported_none();
-    val none:    Limits   = limits_from(?src, ?nothing);
-    if (none.timestamp_valid_bits != 0 || none.timestamp_period != 0.0)     { ret 16; }
-    if (none.max_memory_allocation_size != 0 || none.buffer_device_address) { ret 17; }
-    if (none.device_local_heap_size != 0 || none.unified_memory)            { ret 20; }
+    val none:    Limits   = limits_from(?src, ?nothing, ?req);
+    if (none.timestamp_valid_bits != 0 || none.timestamp_period != 0.0)           { ret 16; }
+    if (none.max_memory_allocation_size != 0 || features_has(none.features, bda)) { ret 17; }
+    if (none.device_local_heap_size != 0 || none.unified_memory)                  { ret 20; }
+    if (features_has(none.features, int64))                                       { ret 24; }
     ret 0;
 }
 
@@ -265,25 +300,26 @@ test limits_from__dispatch_and_draw_bindings {
     var src: vk.PhysicalDeviceLimits;
     src.maxPerStageDescriptorStorageBuffers = 4;
     src.maxDescriptorSetStorageBuffers      = 24;
-    var none: Reported = reported_none();
-    var l:    Limits   = limits_from(?src, ?none);
+    var none: Reported     = reported_none();
+    var any:  Requirements = requirements_none();
+    var l:    Limits       = limits_from(?src, ?none, ?any);
     if (l.max_dispatch_bindings != 4) { ret 1; }
     if (l.max_draw_bindings != 2)     { ret 2; }
     # a draw's layout holds set 0 beside the whole STORAGE_SET, so the
     # per-layout count bounds both less set 0's
     src.maxPerStageDescriptorStorageBuffers = 1048576;
     src.maxDescriptorSetStorageBuffers      = 7;
-    l                                       = limits_from(?src, ?none);
+    l                                       = limits_from(?src, ?none, ?any);
     if (l.max_dispatch_bindings != 5) { ret 3; }
     if (l.max_draw_bindings != 5)     { ret 4; }
     src.maxDescriptorSetStorageBuffers = 1048576;
-    l                                  = limits_from(?src, ?none);
+    l                                  = limits_from(?src, ?none, ?any);
     if (l.max_dispatch_bindings != MAX_STORAGE_BINDINGS) { ret 5; }
     if (l.max_draw_bindings != MAX_STORAGE_BINDINGS)     { ret 6; }
     # a device that cannot hold set 0's own leaves a draw nothing, not a wrapped count
     src.maxPerStageDescriptorStorageBuffers = 1;
     src.maxDescriptorSetStorageBuffers      = 24;
-    l                                       = limits_from(?src, ?none);
+    l                                       = limits_from(?src, ?none, ?any);
     if (l.max_dispatch_bindings != 1) { ret 7; }
     if (l.max_draw_bindings != 0)     { ret 8; }
     ret 0;

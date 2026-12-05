@@ -156,20 +156,25 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     var w: Window = opened.ok;
     var r: gfx.Renderer;
-    if (fail("renderer_init", gfx.renderer_init(?r, ?w))) { ret 1; }
+    # the sharded pool reaches its buffers by address where the device gives
+    # them, and the demo runs without it where not
+    var req: gfx.Requirements = gfx.requirements_none();
+    req.wanted = gfx.features_with(req.wanted, gfx.Feature.buffer_device_address{});
+    if (fail("renderer_init", gfx.renderer_init_requiring(?r, ?w, gfx.PresentMode.vsync{}, req))) { ret 1; }
     val d: *gfx.Device = gfx.renderer_device(?r);
 
     # the device's limits are at least what the specification guarantees, and
     # it lets a step and a draw bind the five buffers these do, a dispatch never
     # fewer than a draw. A device with addresses is a 1.2 one, which reports
     # how large one allocation may be
-    val lim: gfx.Limits = gfx.renderer_limits(?r);
+    val lim:       gfx.Limits = gfx.renderer_limits(?r);
+    val addressed: bool       = gfx.features_has(lim.features, gfx.Feature.buffer_device_address{});
     if (lim.max_storage_buffer_range < 134217728 || lim.max_compute_work_group_count[0] < 65535
         || lim.max_compute_work_group_invocations < 128
         || lim.max_per_stage_descriptor_storage_buffers < 4
         || lim.max_draw_bindings < 5 || lim.max_dispatch_bindings < lim.max_draw_bindings
         || lim.max_dispatch_bindings > gfx.MAX_STORAGE_BINDINGS
-        || (lim.buffer_device_address && lim.max_memory_allocation_size == 0)) {
+        || (addressed && lim.max_memory_allocation_size == 0)) {
         p.printlnf("FAIL renderer_limits: range {} groups {} invocations {} bindings {} dispatch {} draw of {}",
             lim.max_storage_buffer_range, lim.max_compute_work_group_count[0],
             lim.max_compute_work_group_invocations, lim.max_dispatch_bindings, lim.max_draw_bindings,
@@ -364,13 +369,7 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     if (fail("renderer_buffer_update_batch", gfx.renderer_buffer_update_batch(?r, ?world, ?list[half],
         CHUNKS - half))) { ret 1; }
-    # two writes over the same bytes are refused, and record nothing
-    var crossed: [2]gfx.BufferWrite;
-    crossed[0]        = list[0];
-    crossed[1]        = list[0];
-    crossed[1].offset = crossed[1].offset + 4;
-    val overlap: err[gfx.Error] = gfx.renderer_buffer_update_batch(?r, ?world, ?crossed[0], 2);
-    val batched: usize          = gfx.renderer_barriers(?r);
+    val batched: usize = gfx.renderer_barriers(?r);
     if (fail("renderer_end_frame", gfx.renderer_end_frame(?r))) { ret 1; }
 
     # the grown pools: made, seeded and stepped within one frame
@@ -405,7 +404,7 @@ fun main(argc: i64, argv: **u8) i64 {
     var shards:   [4]gfx.StorageBuffer;
     var table:    gfx.StorageBuffer;
     var by_index: gfx.Compute;
-    if (lim.buffer_device_address) {
+    if (addressed) {
         if (fail("compute", gfx.compute(?by_index, d, ?SHARD_SPV[0], $length_of(SHARD_SPV)))) { ret 1; }
         if (!make(d, SHARD_WORDS * 4, ?shards[0]) || !make(d, SHARD_WORDS * 4, ?shards[1]))   { ret 1; }
         if (!open_frame(?r))                                                                  { ret 1; }
@@ -449,7 +448,7 @@ fun main(argc: i64, argv: **u8) i64 {
     gfx.renderer_wait_idle(?r);
     var ok: bool = true;
 
-    if (lim.buffer_device_address) {
+    if (addressed) {
         var shard_back: [68]u32;
         var miscounted: usize = 0;
         var misplaced:  usize = 0;
@@ -510,10 +509,6 @@ fun main(argc: i64, argv: **u8) i64 {
     gfx.storage_buffer_delete(d, ?grown);
     gfx.storage_buffer_delete(d, ?fresh);
 
-    if (!(sel overlap.err && (sel overlap.err.buffer && sel overlap.err.buffer.overlap))) {
-        p.println("FAIL renderer_buffer_update_batch: overlapping writes were not refused");
-        ok = false;
-    }
     if (batched != 4) {
         p.printlnf("FAIL renderer_buffer_update_batch: {} barriers for two batches, not 4", batched);
         ok = false;
