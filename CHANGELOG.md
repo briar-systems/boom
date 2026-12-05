@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-05
+
+### Added
+- `Feature` names an optional device feature, and `FeatureSet` holds a set of them, built with `features_none` and `features_with` and asked with `features_has`. One table in `boom.graphics.feature` declares each feature once: where a device reports it, the API version it needs, whether it is on when asked for or always, and the SPIR-V capabilities it licenses. Selection, device creation, `Limits` and the unmet message all read it, so a new feature is one case and one entry (#362).
+- `Feature.shader_int64`. An app whose shaders use 64-bit integers asks for it and builds them with `"Int64"` in its SPIR-V target's `ext` (#360).
+- `Feature.subgroup_basic` through `Feature.subgroup_quad`, read from the device's supported subgroup operations (#362).
+- `Requirements.wanted` holds features turned on where the chosen device offers them, filtering nothing. `Requirements.features` holds the ones an app cannot run without (#362).
+- A shader module that declares a capability the device was not created with a feature for is refused with `ShaderError.capability`, naming the capability and the feature that licenses it, and bytes that are not SPIR-V are refused with `ShaderError.not_spirv`. A compute stage is checked when it is made and a `Shader` when its first pipeline is built (#362).
+
+### Changed
+- `Requirements.buffer_device_address` is replaced by `Feature.buffer_device_address` in `Requirements.features` or `Requirements.wanted`, and `Requirement.buffer_device_address` by `Requirement.feature` (#362).
+- `Limits.buffer_device_address` is replaced by `features_has(limits.features, Feature.buffer_device_address{})` (#362).
+- bufferDeviceAddress is on only when asked for, where it was on whenever the device offered it. An app that reaches buffers by address puts the feature in `features` or `wanted`, and `storage_buffer_address` says so when it is missing (#362).
+- An app whose shaders use subgroup operations asks for the matching `Feature`, or its modules are refused (#362).
+
 ## [0.53.1] - 2026-12-05
 
 ### Changed
