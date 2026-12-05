@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.53.1] - 2026-12-05
+
+### Changed
+- boom requires glfw `^0.12.1` and pins that release. An artifact of a consumer whose entry reaches no glfw code, a headless server beside a windowed game, links on windows, where it was refused with `link.input_invalid` naming `gdi32`, since glfw's shared link entries are loaded only where the image imports from them (#356, briar-systems/mach-glfw#120).
+
 ## [0.53.0] - 2026-12-04
 
 ### Added
