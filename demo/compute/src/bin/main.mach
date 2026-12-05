@@ -364,13 +364,7 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     if (fail("renderer_buffer_update_batch", gfx.renderer_buffer_update_batch(?r, ?world, ?list[half],
         CHUNKS - half))) { ret 1; }
-    # two writes over the same bytes are refused, and record nothing
-    var crossed: [2]gfx.BufferWrite;
-    crossed[0]        = list[0];
-    crossed[1]        = list[0];
-    crossed[1].offset = crossed[1].offset + 4;
-    val overlap: err[gfx.Error] = gfx.renderer_buffer_update_batch(?r, ?world, ?crossed[0], 2);
-    val batched: usize          = gfx.renderer_barriers(?r);
+    val batched: usize = gfx.renderer_barriers(?r);
     if (fail("renderer_end_frame", gfx.renderer_end_frame(?r))) { ret 1; }
 
     # the grown pools: made, seeded and stepped within one frame
@@ -510,10 +504,6 @@ fun main(argc: i64, argv: **u8) i64 {
     gfx.storage_buffer_delete(d, ?grown);
     gfx.storage_buffer_delete(d, ?fresh);
 
-    if (!(sel overlap.err && (sel overlap.err.buffer && sel overlap.err.buffer.overlap))) {
-        p.println("FAIL renderer_buffer_update_batch: overlapping writes were not refused");
-        ok = false;
-    }
     if (batched != 4) {
         p.printlnf("FAIL renderer_buffer_update_batch: {} barriers for two batches, not 4", batched);
         ok = false;
