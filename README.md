@@ -244,8 +244,10 @@ attachment (`BlendMode.opaque{}`), compose with source alpha
 as well as RGB, and the selected mode applies to every attachment in the pass.
 
 **Reading a target back is a stall, and that is the point.** `render_target_read`
-copies the first colour attachment into host memory as packed RGBA8 and
-`render_target_read_raw_at` copies any attachment in its native format, which is
+copies the first colour attachment into host memory as packed RGBA8, red first,
+from any format that packs a texel in four bytes (eight-bit RGBA or BGRA and the
+10-bit surfaces), and `render_target_read_raw_at` copies any attachment in its
+native format, which is
 the operation behind a screenshot, a rendering test, or a probe that checks a
 pass drew what it claimed. Both drain the device before copying, so the image is
 whole rather than one a pass was still writing, and that drain is a full
@@ -264,13 +266,20 @@ belongs to the presentation engine, so there is no reading back what was shown.
 its last pass and the present, and `renderer_end_frame` delivers it into the
 caller's buffer of `renderer_window_bytes` bytes as RGBA at eight bits a
 channel, whatever the swapchain packs (unlike a target the values are what the
-display receives, not decoded). The surface is 10-bit where the device offers
-one with an sRGB colour space, so a game's last stage writes sRGB-encoded values
-itself when `renderer_is_srgb` says the surface does not encode. It waits for that frame, so it
-costs the overlap with the next. A surface may withhold `TRANSFER_SRC` on its
+display receives, not decoded). It waits for that frame, so it costs the
+overlap with the next. A surface may withhold `TRANSFER_SRC` on its
 images and then the window cannot be read at all: `renderer_window_readable`
 says so, and the capture is refused with `RendererError.window_readback`. boom
 requests the usage only when the surface offers it and never assumes it.
+
+**The surface encodes sRGB unless a game asks otherwise.** boom's shaders write
+linear light and the default surface, an eight-bit sRGB format, encodes it on
+write. `Requirements.surface = gfx.Surface.ten_bit{}` asks for ten bits a
+channel instead, where the surface offers them in an sRGB colour space, which
+bands a smooth gradient less. That format does not encode, so a game asking for
+it writes sRGB-encoded values from its last stage itself, and boom's own
+shaders draw too dark there. Where ten bits are not offered the game gets the
+encoding surface, and `renderer_is_srgb` says which one it got.
 
 `renderer_begin_frame` returns `res[bool, Error]`, and the `bool` says whether a
 frame was actually opened. A `false` there is a swapchain that went out of date
@@ -477,8 +486,13 @@ module boom is handed is checked against that set before any driver sees it:
 one declaring a capability the device was not created with a feature for, such
 as `Int64` without `shaderInt64`, is refused with `ShaderError.capability`,
 whose `Unlicensed` carries the capability (`capability_name`) and the
-`Feature` that would allow it. The features boom knows, the capabilities each
-allows and how a new one is declared are in `boom.graphics.feature`.
+`Feature` that would allow it. boom knows every Vulkan 1.0, 1.1 and 1.2 core
+feature that licenses a capability a vertex, fragment or compute stage may
+declare, each named as Vulkan names it in snake case (`Feature.shader_float64`,
+`Feature.storage_buffer16_bit_access`, `Feature.vulkan_memory_model`), and
+what each API version grants every device is on without asking. The features,
+the capabilities each allows and how a new one is declared are in
+`boom.graphics.feature`.
 
 ```mach
 # once

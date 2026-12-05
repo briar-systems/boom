@@ -66,6 +66,8 @@ use boom.graphics.image.DepthAttachment;
 use boom.graphics.image.depth_attachment_dnit;
 use boom.graphics.image.depth_attachment_init;
 use boom.graphics.image.image_bytes;
+use boom.graphics.image.image_format_packs_rgba8;
+use boom.graphics.image.image_texels_rgba8;
 use boom.graphics.image.transition;
 use boom.graphics.pass.PassOptions;
 use boom.graphics.pass.pass_clearing;
@@ -518,12 +520,14 @@ pub fun frame_resume_pass(f: *FrameLoop, s: *Swapchain) {
 
 # Arm a readback of the window for the frame being recorded.
 #
-# Refused when the surface did not offer TRANSFER_SRC (window_readback) or when
+# Refused when the surface did not offer TRANSFER_SRC (window_readback), when
+# its format does not pack a texel in four bytes (readback_format), or when
 # `out` is smaller than width * height * 4 (readback_short, carrying the size).
-# The bytes are the swapchain's packed format, so consult the swapchain for
-# the channel order. `out` must stay valid until frame_end returns.
+# The bytes are RGBA, eight bits a channel, alpha opaque, whatever the surface
+# packs. `out` must stay valid until frame_end returns.
 pub fun frame_capture(f: *FrameLoop, s: *Swapchain, out: *u8, len: usize) err[Error] {
-    if (!s.readable) { ret err[Error].err{Error.renderer{RendererError.window_readback{}}}; }
+    if (!s.readable)                         { ret err[Error].err{Error.renderer{RendererError.window_readback{}}}; }
+    if (!image_format_packs_rgba8(s.format)) { ret err[Error].err{Error.image{ImageError.readback_format{}}}; }
     val need: usize = image_bytes(s.width, s.height);
     if (len < need) { ret err[Error].err{Error.image{ImageError.readback_short{need}}}; }
     f.capture = opt[Capture].some{Capture{out: out, len: len}};
@@ -672,30 +676,7 @@ fun capture_fulfil(f: *FrameLoop, v: *Vk, staging: *Buffer, i: usize, pixels: us
         ret err[Error].err{mapped.err};
     }
     if (sel f.capture.some) {
-        val src: *u32  = mapped.ok:~*u32;
-        val out: *u8   = f.capture.some.out;
-        var k:   usize = 0;
-        for (k < pixels) {
-            val w: u32 = src[k];
-            var c: [3]u32;
-            if (format == vk.FORMAT_A2B10G10R10_UNORM_PACK32 || format == vk.FORMAT_A2R10G10B10_UNORM_PACK32) {
-                # ten bits each, rounded to eight, red lowest or blue lowest
-                c = [3]u32{w & 1023, (w >> 10) & 1023, (w >> 20) & 1023};
-                c = [3]u32{(c[0] * 255 + 511) / 1023, (c[1] * 255 + 511) / 1023, (c[2] * 255 + 511) / 1023};
-                if (format == vk.FORMAT_A2R10G10B10_UNORM_PACK32) { c = [3]u32{c[2], c[1], c[0]}; }
-            }
-            or (format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM) {
-                c = [3]u32{(w >> 16) & 255, (w >> 8) & 255, w & 255};
-            }
-            or {
-                c = [3]u32{w & 255, (w >> 8) & 255, (w >> 16) & 255};
-            }
-            out[k * 4]     = c[0]::u8;
-            out[k * 4 + 1] = c[1]::u8;
-            out[k * 4 + 2] = c[2]::u8;
-            out[k * 4 + 3] = 255;
-            k              = k + 1;
-        }
+        image_texels_rgba8(mapped.ok:~*u8, f.capture.some.out, pixels, format, true);
     }
     buffer_unmap(staging, v);
     capture_drop(f, v, staging, true);
@@ -847,8 +828,17 @@ test frame_capture__arms_only_a_readable_full_request {
     if (!sel e.err.renderer.window_readback) { ret 3; }
     if (sel f.capture.some)                  { ret 4; }
 
-    # a short buffer names the bytes the window needs
+    # a surface format with no four-byte texel has nothing to convert
     s.readable = true;
+    s.format   = vk.FORMAT_R16G16B16A16_SFLOAT;
+    val wide: err[Error] = frame_capture(?f, ?s, ?out[0], 256);
+    if (!sel wide.err)                       { ret 13; }
+    if (!sel wide.err.image)                 { ret 14; }
+    if (!sel wide.err.image.readback_format) { ret 15; }
+    if (sel f.capture.some)                  { ret 16; }
+
+    # a short buffer names the bytes the window needs
+    s.format = vk.FORMAT_A2B10G10R10_UNORM_PACK32;
     val short: err[Error] = frame_capture(?f, ?s, ?out[0], 255);
     if (!sel short.err)                        { ret 5; }
     if (!sel short.err.image)                  { ret 6; }

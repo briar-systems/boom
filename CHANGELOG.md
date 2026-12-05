@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-05
+
+### Added
+- `Requirements.surface` picks the surface format. `Surface.encoded`, the default, is an eight-bit sRGB format that encodes on write. `Surface.ten_bit` asks for ten bits a channel where the surface offers them in an sRGB colour space and falls back to the encoding format where not. That format does not encode, so an app asking for it writes sRGB-encoded values from its last stage, and `renderer_is_srgb` says which surface it got (#368).
+- A `Feature` for every Vulkan 1.0, 1.1 and 1.2 core feature that licenses a SPIR-V capability a vertex, fragment or compute stage may declare, so an app whose shaders need `Float64`, `Int16`, `ImageCubeArray`, `StorageImageWriteWithoutFormat`, 16-bit or 8-bit storage, the Vulkan memory model or non-uniform descriptor indexing asks for the feature instead of having its modules refused. The 1.1 features are read from `VkPhysicalDeviceVulkan11Features`, so they are offered on a 1.2 device and up (#370).
+- `Feature.core_1_1`, `Feature.core_1_2` and `Feature.core_1_3`, what each API version allows every device with no feature: `DeviceGroup`, `ShaderNonUniform`, and storage image reads and writes without a format. Like `core_1_0` they are on whenever the version is reached (#370).
+
+### Changed
+- The surface encodes sRGB by default again, as before #330. An app that relied on getting a 10-bit surface by default asks for it with `Surface.ten_bit` (#368).
+- `render_target_read` returns tightly packed RGBA8 in RGBA order for every attachment format that packs a texel in four bytes, converting the way a window capture does. A BGRA attachment comes back red first, a 10-bit one has its channels rounded to eight and its two alpha bits widened, and eight-bit alpha is kept as stored. rgba16_float and rgba32_float are still refused with `readback_format` (#366).
+- A window capture of a surface whose format does not pack a texel in four bytes is refused with `readback_format` instead of being read as eight-bit RGBA (#366).
+
+### Removed
+- `render_target_bgra`, since a target read is always RGBA (#366).
+
+### Fixed
+- A read of a default render target on a 10-bit surface is no longer refused, so the demos that read one run there (#366).
+- boom no longer picks a 10-bit surface on its own, where its built-in shaders, which leave the sRGB encode to the surface, drew everything too dark (#368).
+- `StorageImageExtendedFormats`, which Vulkan 1.0 allows every device, is licensed by `Feature.core_1_0`, where a module declaring it was refused (#370).
+
 ## [0.54.0] - 2026-12-05
 
 ### Added

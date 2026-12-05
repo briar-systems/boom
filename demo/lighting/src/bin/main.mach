@@ -976,18 +976,12 @@ fun on_dnit(ctx: *Context) {
     val g: *Game = context_user(ctx)::*Game;
     if (g.ready == 0) { ret; }
 
-    val d:    *gfx.Device = gfx.renderer_device(?g.renderer);
-    val bgra: bool        = gfx.render_target_bgra(?g.gbuf);
+    val d: *gfx.Device = gfx.renderer_device(?g.renderer);
 
-    # Channel indices into the readback, which follows the surface format
-    # rather than RGBA. render_target_bgra is what says which.
-    var cr: usize = 0;
-    var cb: usize = 2;
-    if (bgra) {
-        cr = 2;
-        cb = 0;
-    }
+    # channel indices into the readback, which is RGBA whatever the target stores
+    val cr: usize = 0;
     val cg: usize = 1;
+    val cb: usize = 2;
 
     val cols: i32 = (GW + TILE - 1) / TILE;
     val rows: i32 = (GH + TILE - 1) / TILE;
@@ -1021,7 +1015,6 @@ fun on_dnit(ctx: *Context) {
                 "the second sampler did not read the white fallback");
         }
     }
-    print.printlnf("readback channel order: bgra={}", bgra);
 
     # The two floor texels the shadow claim is made about. Both are 170 world
     # units from the static light, so their attenuation and their angle to it

@@ -37,10 +37,10 @@
 # in Block and its arm in block_spec as well, and a struct binding in mach-vk if
 # it has none. Each kind:
 #
-#   1.0 feature (shaderFloat64):    block features_1_0,
-#                                   $offset_of(vk.PhysicalDeviceFeatures, shaderFloat64)
-#   core versioned (shaderInt8):    block features_1_2,
-#                                   $offset_of(vk.PhysicalDeviceVulkan12Features, shaderInt8)
+#   1.0 feature (multiViewport):    block features_1_0,
+#                                   $offset_of(vk.PhysicalDeviceFeatures, multiViewport)
+#   core versioned (multiview):     block features_1_1,
+#                                   $offset_of(vk.PhysicalDeviceVulkan11Features, multiview)
 #   extension's (rayQuery):         a Block whose spec names
 #                                   "VK_KHR_ray_query" and the struct's sType
 #   property bits (subgroup vote):  a properties Block, the field's offset and
@@ -75,22 +75,83 @@ pub val API_VERSION_1_3: u32 = 0x00403000;
 
 # a device feature boom knows, named as its Vulkan feature is
 # ---
-# core_1_0:                  the capabilities Vulkan 1.0 allows every device:
-#                            Shader, Matrix, InputAttachment, Sampled1D,
-#                            Image1D, SampledBuffer, ImageBuffer, ImageQuery and
-#                            DerivativeControl. Implied, never asked for
-# shader_int64:              shaderInt64, so a module may declare Int64
-# buffer_device_address:     bufferDeviceAddress, core and optional in 1.2, so
-#                            storage buffers have addresses and a module may
-#                            declare PhysicalStorageBufferAddresses
-# subgroup_basic:            the basic subgroup operations of 1.1, GroupNonUniform
-# subgroup_vote:             GroupNonUniformVote
-# subgroup_arithmetic:       GroupNonUniformArithmetic
-# subgroup_ballot:           GroupNonUniformBallot
-# subgroup_shuffle:          GroupNonUniformShuffle
-# subgroup_shuffle_relative: GroupNonUniformShuffleRelative
-# subgroup_clustered:        GroupNonUniformClustered
-# subgroup_quad:             GroupNonUniformQuad
+# core_1_0:                                         the capabilities Vulkan 1.0 allows every device:
+#                                                   Shader, Matrix, InputAttachment, Sampled1D,
+#                                                   Image1D, SampledBuffer, ImageBuffer, ImageQuery,
+#                                                   DerivativeControl and StorageImageExtendedFormats.
+#                                                   Implied, never asked for
+# shader_int64:                                     shaderInt64, so a module may declare Int64
+# buffer_device_address:                            bufferDeviceAddress, core and optional in 1.2, so
+#                                                   storage buffers have addresses and a module may
+#                                                   declare PhysicalStorageBufferAddresses
+# subgroup_basic:                                   the basic subgroup operations of 1.1, GroupNonUniform
+# subgroup_vote:                                    GroupNonUniformVote
+# subgroup_arithmetic:                              GroupNonUniformArithmetic
+# subgroup_ballot:                                  GroupNonUniformBallot
+# subgroup_shuffle:                                 GroupNonUniformShuffle
+# subgroup_shuffle_relative:                        GroupNonUniformShuffleRelative
+# subgroup_clustered:                               GroupNonUniformClustered
+# subgroup_quad:                                    GroupNonUniformQuad
+# image_cube_array:                                 imageCubeArray, ImageCubeArray and SampledCubeArray
+# sample_rate_shading:                              sampleRateShading, SampleRateShading and
+#                                                   InterpolationFunction
+# shader_image_gather_extended:                     shaderImageGatherExtended, ImageGatherExtended
+# shader_storage_image_multisample:                 shaderStorageImageMultisample, StorageImageMultisample
+#                                                   and ImageMSArray
+# shader_storage_image_read_without_format:         shaderStorageImageReadWithoutFormat,
+#                                                   StorageImageReadWithoutFormat
+# shader_storage_image_write_without_format:        shaderStorageImageWriteWithoutFormat,
+#                                                   StorageImageWriteWithoutFormat
+# shader_uniform_buffer_array_dynamic_indexing:     shaderUniformBufferArrayDynamicIndexing,
+#                                                   UniformBufferArrayDynamicIndexing
+# shader_sampled_image_array_dynamic_indexing:      shaderSampledImageArrayDynamicIndexing,
+#                                                   SampledImageArrayDynamicIndexing
+# shader_storage_buffer_array_dynamic_indexing:     shaderStorageBufferArrayDynamicIndexing,
+#                                                   StorageBufferArrayDynamicIndexing
+# shader_storage_image_array_dynamic_indexing:      shaderStorageImageArrayDynamicIndexing,
+#                                                   StorageImageArrayDynamicIndexing
+# shader_clip_distance:                             shaderClipDistance, ClipDistance
+# shader_cull_distance:                             shaderCullDistance, CullDistance
+# shader_float64:                                   shaderFloat64, Float64
+# shader_int16:                                     shaderInt16, Int16
+# shader_resource_min_lod:                          shaderResourceMinLod, MinLod
+# core_1_1:                                         what Vulkan 1.1 allows every device, DeviceGroup.
+#                                                   Implied, never asked for
+# storage_buffer16_bit_access:                      storageBuffer16BitAccess, StorageBuffer16BitAccess
+# uniform_and_storage_buffer16_bit_access:          uniformAndStorageBuffer16BitAccess,
+#                                                   UniformAndStorageBuffer16BitAccess
+# storage_push_constant16:                          storagePushConstant16, StoragePushConstant16
+# storage_input_output16:                           storageInputOutput16, StorageInputOutput16
+# variable_pointers_storage_buffer:                 variablePointersStorageBuffer,
+#                                                   VariablePointersStorageBuffer
+# variable_pointers:                                variablePointers, VariablePointers
+# shader_draw_parameters:                           shaderDrawParameters, DrawParameters
+# core_1_2:                                         what Vulkan 1.2 allows every device, ShaderNonUniform.
+#                                                   Implied, never asked for
+# storage_buffer8_bit_access:                       storageBuffer8BitAccess, StorageBuffer8BitAccess
+# uniform_and_storage_buffer8_bit_access:           uniformAndStorageBuffer8BitAccess,
+#                                                   UniformAndStorageBuffer8BitAccess
+# storage_push_constant8:                           storagePushConstant8, StoragePushConstant8
+# shader_buffer_int64_atomics:                      shaderBufferInt64Atomics, Int64Atomics
+# shader_shared_int64_atomics:                      shaderSharedInt64Atomics, Int64Atomics
+# shader_float16:                                   shaderFloat16, Float16
+# shader_int8:                                      shaderInt8, Int8
+# shader_uniform_buffer_array_non_uniform_indexing: shaderUniformBufferArrayNonUniformIndexing,
+#                                                   UniformBufferArrayNonUniformIndexing
+# shader_sampled_image_array_non_uniform_indexing:  shaderSampledImageArrayNonUniformIndexing,
+#                                                   SampledImageArrayNonUniformIndexing
+# shader_storage_buffer_array_non_uniform_indexing: shaderStorageBufferArrayNonUniformIndexing,
+#                                                   StorageBufferArrayNonUniformIndexing
+# shader_storage_image_array_non_uniform_indexing:  shaderStorageImageArrayNonUniformIndexing,
+#                                                   StorageImageArrayNonUniformIndexing
+# runtime_descriptor_array:                         runtimeDescriptorArray, RuntimeDescriptorArray
+# vulkan_memory_model:                              vulkanMemoryModel, VulkanMemoryModel
+# vulkan_memory_model_device_scope:                 vulkanMemoryModelDeviceScope,
+#                                                   VulkanMemoryModelDeviceScope
+# core_1_3:                                         what Vulkan 1.3 allows every device,
+#                                                   StorageImageReadWithoutFormat and
+#                                                   StorageImageWriteWithoutFormat. Implied, never
+#                                                   asked for
 pub tag Feature: u8 {
     core_1_0;
     shader_int64;
@@ -103,6 +164,45 @@ pub tag Feature: u8 {
     subgroup_shuffle_relative;
     subgroup_clustered;
     subgroup_quad;
+    image_cube_array;
+    sample_rate_shading;
+    shader_image_gather_extended;
+    shader_storage_image_multisample;
+    shader_storage_image_read_without_format;
+    shader_storage_image_write_without_format;
+    shader_uniform_buffer_array_dynamic_indexing;
+    shader_sampled_image_array_dynamic_indexing;
+    shader_storage_buffer_array_dynamic_indexing;
+    shader_storage_image_array_dynamic_indexing;
+    shader_clip_distance;
+    shader_cull_distance;
+    shader_float64;
+    shader_int16;
+    shader_resource_min_lod;
+    core_1_1;
+    storage_buffer16_bit_access;
+    uniform_and_storage_buffer16_bit_access;
+    storage_push_constant16;
+    storage_input_output16;
+    variable_pointers_storage_buffer;
+    variable_pointers;
+    shader_draw_parameters;
+    core_1_2;
+    storage_buffer8_bit_access;
+    uniform_and_storage_buffer8_bit_access;
+    storage_push_constant8;
+    shader_buffer_int64_atomics;
+    shader_shared_int64_atomics;
+    shader_float16;
+    shader_int8;
+    shader_uniform_buffer_array_non_uniform_indexing;
+    shader_sampled_image_array_non_uniform_indexing;
+    shader_storage_buffer_array_non_uniform_indexing;
+    shader_storage_image_array_non_uniform_indexing;
+    runtime_descriptor_array;
+    vulkan_memory_model;
+    vulkan_memory_model_device_scope;
+    core_1_3;
 }
 
 # a set of features, one bit per Feature case
@@ -116,11 +216,13 @@ pub rec FeatureSet {
 # ---
 # none:         no struct; a feature here is offered by the API version alone
 # features_1_0: VkPhysicalDeviceFeatures
+# features_1_1: VkPhysicalDeviceVulkan11Features
 # features_1_2: VkPhysicalDeviceVulkan12Features
 # subgroup:     VkPhysicalDeviceSubgroupProperties
 pub tag Block: u8 {
     none;
     features_1_0;
+    features_1_1;
     features_1_2;
     subgroup;
 }
@@ -171,6 +273,11 @@ pub fun block_spec(b: Block) BlockSpec {
     or (sel b.subgroup) {
         ret BlockSpec{kind: BlockKind.properties{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
             size: $size_of(vk.PhysicalDeviceSubgroupProperties), version: API_VERSION_1_1, extension: nil};
+    }
+    or (sel b.features_1_1) {
+        # the 1.1 features gathered in one struct, which 1.2 introduced
+        ret BlockSpec{kind: BlockKind.features{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            size: $size_of(vk.PhysicalDeviceVulkan11Features), version: API_VERSION_1_2, extension: nil};
     }
 }
 
@@ -226,24 +333,20 @@ pub rec FeatureSpec {
 # the table: what each feature is
 pub fun feature_spec(f: Feature) FeatureSpec {
     if (sel f.core_1_0) {
-        ret FeatureSpec{name: "Vulkan 1.0", block: Block.none{}, offset: 0, mask: 0, version: API_VERSION_1_0,
-            enable:   Enable.implied{},
-            licenses: licenses(cap(0, "Matrix"), cap(1, "Shader"), cap(40, "InputAttachment"), cap(43, "Sampled1D"),
-            cap(44, "Image1D"), cap(46, "SampledBuffer"), cap(47, "ImageBuffer"), cap(50, "ImageQuery"),
-            cap(51, "DerivativeControl")),
-            unmet: "no eligible Vulkan device runs Vulkan 1.0"};
+        ret granted("Vulkan 1.0", API_VERSION_1_0, licenses(cap(0, "Matrix"), cap(1, "Shader"),
+            cap(40, "InputAttachment"), cap(43, "Sampled1D"), cap(44, "Image1D"), cap(46, "SampledBuffer"),
+            cap(47, "ImageBuffer"), cap(49, "StorageImageExtendedFormats"), cap(50, "ImageQuery"),
+            cap(51, "DerivativeControl")), "no eligible Vulkan device runs Vulkan 1.0");
     }
     or (sel f.shader_int64) {
-        ret FeatureSpec{name: "shaderInt64", block: Block.features_1_0{},
-            offset:   $offset_of(vk.PhysicalDeviceFeatures, shaderInt64), mask: 1, version: 0, enable: Enable.asked{},
-            licenses: licenses(cap(11, "Int64")),
-            unmet:    "no eligible Vulkan device offers shaderInt64, which this app requires"};
+        ret boolean("shaderInt64", Block.features_1_0{}, $offset_of(vk.PhysicalDeviceFeatures, shaderInt64),
+            licenses(cap(11, "Int64")), "no eligible Vulkan device offers shaderInt64, which this app requires");
     }
     or (sel f.buffer_device_address) {
-        ret FeatureSpec{name: "bufferDeviceAddress", block: Block.features_1_2{},
-            offset: $offset_of(vk.PhysicalDeviceVulkan12Features, bufferDeviceAddress), mask: 1, version: 0,
-            enable: Enable.asked{}, licenses: licenses(cap(5347, "PhysicalStorageBufferAddresses")),
-            unmet:  "no eligible Vulkan device offers bufferDeviceAddress, which this app requires"};
+        ret boolean("bufferDeviceAddress", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, bufferDeviceAddress),
+            licenses(cap(5347, "PhysicalStorageBufferAddresses")),
+            "no eligible Vulkan device offers bufferDeviceAddress, which this app requires");
     }
     or (sel f.subgroup_basic) {
         ret subgroup("subgroup basic operations", vk.SUBGROUP_FEATURE_BASIC_BIT, cap(61, "GroupNonUniform"),
@@ -281,6 +384,227 @@ pub fun feature_spec(f: Feature) FeatureSpec {
         ret subgroup("subgroup quad operations", vk.SUBGROUP_FEATURE_QUAD_BIT, cap(68, "GroupNonUniformQuad"),
             "no eligible Vulkan device offers subgroup quad operations, which this app requires");
     }
+    or (sel f.image_cube_array) {
+        ret boolean("imageCubeArray", Block.features_1_0{}, $offset_of(vk.PhysicalDeviceFeatures, imageCubeArray),
+            licenses(cap(34, "ImageCubeArray"), cap(45, "SampledCubeArray")),
+            "no eligible Vulkan device offers imageCubeArray, which this app requires");
+    }
+    or (sel f.sample_rate_shading) {
+        ret boolean("sampleRateShading", Block.features_1_0{}, $offset_of(vk.PhysicalDeviceFeatures, sampleRateShading),
+            licenses(cap(35, "SampleRateShading"), cap(52, "InterpolationFunction")),
+            "no eligible Vulkan device offers sampleRateShading, which this app requires");
+    }
+    or (sel f.shader_image_gather_extended) {
+        ret boolean("shaderImageGatherExtended", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderImageGatherExtended), licenses(cap(25, "ImageGatherExtended")),
+            "no eligible Vulkan device offers shaderImageGatherExtended, which this app requires");
+    }
+    or (sel f.shader_storage_image_multisample) {
+        ret boolean("shaderStorageImageMultisample", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderStorageImageMultisample),
+            licenses(cap(27, "StorageImageMultisample"), cap(48, "ImageMSArray")),
+            "no eligible Vulkan device offers shaderStorageImageMultisample, which this app requires");
+    }
+    or (sel f.shader_storage_image_read_without_format) {
+        ret boolean("shaderStorageImageReadWithoutFormat", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderStorageImageReadWithoutFormat),
+            licenses(cap(55, "StorageImageReadWithoutFormat")),
+            "no eligible Vulkan device offers shaderStorageImageReadWithoutFormat, which this app requires");
+    }
+    or (sel f.shader_storage_image_write_without_format) {
+        ret boolean("shaderStorageImageWriteWithoutFormat", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderStorageImageWriteWithoutFormat),
+            licenses(cap(56, "StorageImageWriteWithoutFormat")),
+            "no eligible Vulkan device offers shaderStorageImageWriteWithoutFormat, which this app requires");
+    }
+    or (sel f.shader_uniform_buffer_array_dynamic_indexing) {
+        ret boolean("shaderUniformBufferArrayDynamicIndexing", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderUniformBufferArrayDynamicIndexing),
+            licenses(cap(28, "UniformBufferArrayDynamicIndexing")),
+            "no eligible Vulkan device offers shaderUniformBufferArrayDynamicIndexing, which this app requires");
+    }
+    or (sel f.shader_sampled_image_array_dynamic_indexing) {
+        ret boolean("shaderSampledImageArrayDynamicIndexing", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderSampledImageArrayDynamicIndexing),
+            licenses(cap(29, "SampledImageArrayDynamicIndexing")),
+            "no eligible Vulkan device offers shaderSampledImageArrayDynamicIndexing, which this app requires");
+    }
+    or (sel f.shader_storage_buffer_array_dynamic_indexing) {
+        ret boolean("shaderStorageBufferArrayDynamicIndexing", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderStorageBufferArrayDynamicIndexing),
+            licenses(cap(30, "StorageBufferArrayDynamicIndexing")),
+            "no eligible Vulkan device offers shaderStorageBufferArrayDynamicIndexing, which this app requires");
+    }
+    or (sel f.shader_storage_image_array_dynamic_indexing) {
+        ret boolean("shaderStorageImageArrayDynamicIndexing", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderStorageImageArrayDynamicIndexing),
+            licenses(cap(31, "StorageImageArrayDynamicIndexing")),
+            "no eligible Vulkan device offers shaderStorageImageArrayDynamicIndexing, which this app requires");
+    }
+    or (sel f.shader_clip_distance) {
+        ret boolean("shaderClipDistance", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderClipDistance), licenses(cap(32, "ClipDistance")),
+            "no eligible Vulkan device offers shaderClipDistance, which this app requires");
+    }
+    or (sel f.shader_cull_distance) {
+        ret boolean("shaderCullDistance", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderCullDistance), licenses(cap(33, "CullDistance")),
+            "no eligible Vulkan device offers shaderCullDistance, which this app requires");
+    }
+    or (sel f.shader_float64) {
+        ret boolean("shaderFloat64", Block.features_1_0{}, $offset_of(vk.PhysicalDeviceFeatures, shaderFloat64),
+            licenses(cap(10, "Float64")), "no eligible Vulkan device offers shaderFloat64, which this app requires");
+    }
+    or (sel f.shader_int16) {
+        ret boolean("shaderInt16", Block.features_1_0{}, $offset_of(vk.PhysicalDeviceFeatures, shaderInt16),
+            licenses(cap(22, "Int16")), "no eligible Vulkan device offers shaderInt16, which this app requires");
+    }
+    or (sel f.shader_resource_min_lod) {
+        ret boolean("shaderResourceMinLod", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, shaderResourceMinLod), licenses(cap(42, "MinLod")),
+            "no eligible Vulkan device offers shaderResourceMinLod, which this app requires");
+    }
+    or (sel f.core_1_1) {
+        ret granted("Vulkan 1.1", API_VERSION_1_1, licenses(cap(4437, "DeviceGroup")),
+            "no eligible Vulkan device runs Vulkan 1.1");
+    }
+    or (sel f.storage_buffer16_bit_access) {
+        ret boolean("storageBuffer16BitAccess", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, storageBuffer16BitAccess),
+            licenses(cap(4433, "StorageBuffer16BitAccess")),
+            "no eligible Vulkan device offers storageBuffer16BitAccess, which this app requires");
+    }
+    or (sel f.uniform_and_storage_buffer16_bit_access) {
+        ret boolean("uniformAndStorageBuffer16BitAccess", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, uniformAndStorageBuffer16BitAccess),
+            licenses(cap(4434, "UniformAndStorageBuffer16BitAccess")),
+            "no eligible Vulkan device offers uniformAndStorageBuffer16BitAccess, which this app requires");
+    }
+    or (sel f.storage_push_constant16) {
+        ret boolean("storagePushConstant16", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, storagePushConstant16),
+            licenses(cap(4435, "StoragePushConstant16")),
+            "no eligible Vulkan device offers storagePushConstant16, which this app requires");
+    }
+    or (sel f.storage_input_output16) {
+        ret boolean("storageInputOutput16", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, storageInputOutput16),
+            licenses(cap(4436, "StorageInputOutput16")),
+            "no eligible Vulkan device offers storageInputOutput16, which this app requires");
+    }
+    or (sel f.variable_pointers_storage_buffer) {
+        ret boolean("variablePointersStorageBuffer", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, variablePointersStorageBuffer),
+            licenses(cap(4441, "VariablePointersStorageBuffer")),
+            "no eligible Vulkan device offers variablePointersStorageBuffer, which this app requires");
+    }
+    or (sel f.variable_pointers) {
+        ret boolean("variablePointers", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, variablePointers), licenses(cap(4442, "VariablePointers")),
+            "no eligible Vulkan device offers variablePointers, which this app requires");
+    }
+    or (sel f.shader_draw_parameters) {
+        ret boolean("shaderDrawParameters", Block.features_1_1{},
+            $offset_of(vk.PhysicalDeviceVulkan11Features, shaderDrawParameters), licenses(cap(4427, "DrawParameters")),
+            "no eligible Vulkan device offers shaderDrawParameters, which this app requires");
+    }
+    or (sel f.core_1_2) {
+        ret granted("Vulkan 1.2", API_VERSION_1_2, licenses(cap(5301, "ShaderNonUniform")),
+            "no eligible Vulkan device runs Vulkan 1.2");
+    }
+    or (sel f.storage_buffer8_bit_access) {
+        ret boolean("storageBuffer8BitAccess", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, storageBuffer8BitAccess),
+            licenses(cap(4448, "StorageBuffer8BitAccess")),
+            "no eligible Vulkan device offers storageBuffer8BitAccess, which this app requires");
+    }
+    or (sel f.uniform_and_storage_buffer8_bit_access) {
+        ret boolean("uniformAndStorageBuffer8BitAccess", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, uniformAndStorageBuffer8BitAccess),
+            licenses(cap(4449, "UniformAndStorageBuffer8BitAccess")),
+            "no eligible Vulkan device offers uniformAndStorageBuffer8BitAccess, which this app requires");
+    }
+    or (sel f.storage_push_constant8) {
+        ret boolean("storagePushConstant8", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, storagePushConstant8),
+            licenses(cap(4450, "StoragePushConstant8")),
+            "no eligible Vulkan device offers storagePushConstant8, which this app requires");
+    }
+    or (sel f.shader_buffer_int64_atomics) {
+        ret boolean("shaderBufferInt64Atomics", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderBufferInt64Atomics), licenses(cap(12, "Int64Atomics")),
+            "no eligible Vulkan device offers shaderBufferInt64Atomics, which this app requires");
+    }
+    or (sel f.shader_shared_int64_atomics) {
+        ret boolean("shaderSharedInt64Atomics", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderSharedInt64Atomics), licenses(cap(12, "Int64Atomics")),
+            "no eligible Vulkan device offers shaderSharedInt64Atomics, which this app requires");
+    }
+    or (sel f.shader_float16) {
+        ret boolean("shaderFloat16", Block.features_1_2{}, $offset_of(vk.PhysicalDeviceVulkan12Features, shaderFloat16),
+            licenses(cap(9, "Float16")), "no eligible Vulkan device offers shaderFloat16, which this app requires");
+    }
+    or (sel f.shader_int8) {
+        ret boolean("shaderInt8", Block.features_1_2{}, $offset_of(vk.PhysicalDeviceVulkan12Features, shaderInt8),
+            licenses(cap(39, "Int8")), "no eligible Vulkan device offers shaderInt8, which this app requires");
+    }
+    or (sel f.shader_uniform_buffer_array_non_uniform_indexing) {
+        ret boolean("shaderUniformBufferArrayNonUniformIndexing", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderUniformBufferArrayNonUniformIndexing),
+            licenses(cap(5306, "UniformBufferArrayNonUniformIndexing")),
+            "no eligible Vulkan device offers shaderUniformBufferArrayNonUniformIndexing, which this app requires");
+    }
+    or (sel f.shader_sampled_image_array_non_uniform_indexing) {
+        ret boolean("shaderSampledImageArrayNonUniformIndexing", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderSampledImageArrayNonUniformIndexing),
+            licenses(cap(5307, "SampledImageArrayNonUniformIndexing")),
+            "no eligible Vulkan device offers shaderSampledImageArrayNonUniformIndexing, which this app requires");
+    }
+    or (sel f.shader_storage_buffer_array_non_uniform_indexing) {
+        ret boolean("shaderStorageBufferArrayNonUniformIndexing", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderStorageBufferArrayNonUniformIndexing),
+            licenses(cap(5308, "StorageBufferArrayNonUniformIndexing")),
+            "no eligible Vulkan device offers shaderStorageBufferArrayNonUniformIndexing, which this app requires");
+    }
+    or (sel f.shader_storage_image_array_non_uniform_indexing) {
+        ret boolean("shaderStorageImageArrayNonUniformIndexing", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, shaderStorageImageArrayNonUniformIndexing),
+            licenses(cap(5309, "StorageImageArrayNonUniformIndexing")),
+            "no eligible Vulkan device offers shaderStorageImageArrayNonUniformIndexing, which this app requires");
+    }
+    or (sel f.runtime_descriptor_array) {
+        ret boolean("runtimeDescriptorArray", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, runtimeDescriptorArray),
+            licenses(cap(5302, "RuntimeDescriptorArray")),
+            "no eligible Vulkan device offers runtimeDescriptorArray, which this app requires");
+    }
+    or (sel f.vulkan_memory_model) {
+        ret boolean("vulkanMemoryModel", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, vulkanMemoryModel), licenses(cap(5345, "VulkanMemoryModel")),
+            "no eligible Vulkan device offers vulkanMemoryModel, which this app requires");
+    }
+    or (sel f.vulkan_memory_model_device_scope) {
+        ret boolean("vulkanMemoryModelDeviceScope", Block.features_1_2{},
+            $offset_of(vk.PhysicalDeviceVulkan12Features, vulkanMemoryModelDeviceScope),
+            licenses(cap(5346, "VulkanMemoryModelDeviceScope")),
+            "no eligible Vulkan device offers vulkanMemoryModelDeviceScope, which this app requires");
+    }
+    or (sel f.core_1_3) {
+        ret granted("Vulkan 1.3", API_VERSION_1_3, licenses(cap(55, "StorageImageReadWithoutFormat"),
+            cap(56, "StorageImageWriteWithoutFormat")), "no eligible Vulkan device runs Vulkan 1.3");
+    }
+}
+
+# a VkBool32 field of a feature block, asked for
+fun boolean(name: str, b: Block, offset: usize, l: Licenses, unmet: str) FeatureSpec {
+    ret FeatureSpec{name: name, block: b, offset: offset, mask: 1, version: 0, enable: Enable.asked{}, licenses: l,
+        unmet: unmet};
+}
+
+# what an API version allows every device, implied once the version is reached
+fun granted(name: str, version: u32, l: Licenses, unmet: str) FeatureSpec {
+    ret FeatureSpec{name: name, block: Block.none{}, offset: 0, mask: 0, version: version, enable: Enable.implied{},
+        licenses: l, unmet: unmet};
 }
 
 # a subgroup operation, one bit of supportedOperations, asked for and
@@ -736,18 +1060,24 @@ test features_offered__reads_each_kind_of_block {
     var s: FeatureSet = features_offered(?q, API_VERSION_1_0);
     if (!features_has(s, Feature.core_1_0{}) || features_count(s) != 1) { ret 1; }
     block_open(?q, Block.features_1_0{});
+    block_open(?q, Block.features_1_1{});
     block_open(?q, Block.features_1_2{});
     block_open(?q, Block.subgroup{});
     val core: *vk.PhysicalDeviceFeatures = block_data(?q, Block.features_1_0{});
     core.shaderInt64 = 1;
+    val v11: *vk.PhysicalDeviceVulkan11Features = block_data(?q, Block.features_1_1{});
+    v11.shaderDrawParameters = 1;
     val v12: *vk.PhysicalDeviceVulkan12Features = block_data(?q, Block.features_1_2{});
     v12.bufferDeviceAddress = 1;
     val sub: *vk.PhysicalDeviceSubgroupProperties = block_data(?q, Block.subgroup{});
     sub.supportedOperations = vk.SUBGROUP_FEATURE_BASIC_BIT | vk.SUBGROUP_FEATURE_VOTE_BIT;
     s                       = features_offered(?q, API_VERSION_1_2);
-    if (!features_has(s, Feature.shader_int64{}) || !features_has(s, Feature.buffer_device_address{})) { ret 2; }
-    if (!features_has(s, Feature.subgroup_basic{}) || !features_has(s, Feature.subgroup_vote{}))       { ret 3; }
-    if (features_has(s, Feature.subgroup_ballot{}) || features_count(s) != 5)                          { ret 4; }
+    if (!features_has(s, Feature.shader_int64{}) || !features_has(s, Feature.buffer_device_address{}))    { ret 2; }
+    if (!features_has(s, Feature.subgroup_basic{}) || !features_has(s, Feature.subgroup_vote{}))          { ret 3; }
+    if (features_has(s, Feature.subgroup_ballot{}) || !features_has(s, Feature.shader_draw_parameters{})) { ret 4; }
+    # 1.1 and 1.2 grant theirs at 1.2, and 1.3 does not yet
+    if (!features_has(s, Feature.core_1_2{}) || features_has(s, Feature.core_1_3{})) { ret 6; }
+    if (features_count(s) != 8)                                                      { ret 7; }
     # a block that was not read offers nothing, whatever it holds
     q.present[block_index(Block.features_1_2{})] = false;
     s                                            = features_offered(?q, API_VERSION_1_2);

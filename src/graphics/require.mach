@@ -12,6 +12,8 @@
 # later on a device that cannot run it. A feature in wanted filters nothing: it
 # is on where the picked device offers it, renderer_limits says whether it is,
 # and among devices of one type the one offering more of them is preferred.
+# Requirements.surface is a preference of the same kind: it picks the surface
+# format where the surface offers it and filters no device.
 #
 # ADDING A FEATURE is an entry in boom.graphics.feature and nothing here.
 # ADDING A REQUIREMENT that is not a device feature is a field in Requirements,
@@ -41,11 +43,26 @@ use std.types.string.str;
 # wanted:      the device features it uses where a device offers them and runs
 #              without where not, on in the device when it offers them and
 #              reported by renderer_limits
+# surface:     the surface format it prefers, reported by renderer_is_srgb
 pub rec Requirements {
     api_version: u32;
     timestamps:  bool;
     features:    FeatureSet;
     wanted:      FeatureSet;
+    surface:     Surface;
+}
+
+# which surface format an app draws to, and so who applies the sRGB encode
+# ---
+# encoded: an eight-bit sRGB format, which encodes on write, so the linear
+#          values boom's shaders write display as authored
+# ten_bit: ten bits a channel where the surface offers them in an sRGB colour
+#          space, the encoded format where not. the format does not encode, so
+#          the app's last stage writes sRGB-encoded values itself and boom's
+#          own shaders draw too dark there
+pub tag Surface: u8 {
+    encoded;
+    ten_bit;
 }
 
 # one requirement a device did not meet, named as its Requirements field is
@@ -61,7 +78,8 @@ pub tag Requirement: u8 {
 
 # requirements that every device meets, for an app to set its needs on
 pub fun requirements_none() Requirements {
-    ret Requirements{api_version: 0, timestamps: false, features: features_none(), wanted: features_none()};
+    ret Requirements{api_version: 0, timestamps: false, features: features_none(), wanted: features_none(),
+        surface: Surface.encoded{}};
 }
 
 # a line saying which requirement no eligible device met
