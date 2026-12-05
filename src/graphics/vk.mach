@@ -57,6 +57,7 @@ use boom.graphics.physical.device_type_from;
 use boom.graphics.physical.override_from;
 use boom.graphics.physical.pick_device;
 use boom.graphics.require.Requirements;
+use boom.graphics.require.Surface;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
 use boom.graphics.retire.Retire;
@@ -287,7 +288,7 @@ pub fun vk_init(v: *Vk, window: glfw.Window, app_name: str, require: *Requiremen
     # incompatible with the window pass and every draw into it would be rejected.
     # Deriving it in one place makes that agreement structural rather than a
     # convention each caller has to remember.
-    val picked: res[vk.SurfaceFormatKHR, Error] = pick_format(v);
+    val picked: res[vk.SurfaceFormatKHR, Error] = pick_format(v, require.surface);
     if (sel picked.err) {
         vk.vkDestroyDevice(v.device, nil);
         destroy_surface_and_instance(v);
@@ -306,12 +307,15 @@ fun destroy_surface_and_instance(v: *Vk) {
     vk.vkDestroyInstance(v.instance, nil);
 }
 
-# Pick a surface format, preferring 8-bit sRGB.
+# Pick the surface format the app asked for, or the nearest one offered.
 #
 # Falls back to the first format the surface reports rather than failing. Every
 # surface offers at least one, and a renderer that insists on a preferred format
 # cannot start on hardware that does not offer it.
-fun pick_format(v: *Vk) res[vk.SurfaceFormatKHR, Error] {
+# ---
+# v:       the device, whose surface is asked
+# surface: the app's choice from Requirements
+fun pick_format(v: *Vk, surface: Surface) res[vk.SurfaceFormatKHR, Error] {
     var count:   u32 = 0;
     val counted: i32 = vk.vkGetPhysicalDeviceSurfaceFormatsKHR(v.physical, v.surface, ?count, nil);
     if (!enumerated(counted)) {
@@ -329,40 +333,49 @@ fun pick_format(v: *Vk) res[vk.SurfaceFormatKHR, Error] {
         ret res[vk.SurfaceFormatKHR, Error].err{vk_failed(VkCall.get_surface_formats{}, listed)};
     }
 
-    # TEN BITS A CHANNEL WHERE THE SURFACE OFFERS THEM. Eight bits band a smooth
+    ret res[vk.SurfaceFormatKHR, Error].ok{formats[choose_format(?formats[0], cap, surface)]};
+}
+
+# The index of the format to use among those a surface offers.
+# ---
+# formats: what the surface offers, at least one
+# count:   how many
+# surface: the app's choice from Requirements
+fun choose_format(formats: *vk.SurfaceFormatKHR, count: u32, surface: Surface) u32 {
+    # TEN BITS A CHANNEL ONLY WHEN THE APP ASKS. Eight bits band a smooth
     # gradient, the sky's or a shadow's, in steps the eye sees, and four times
-    # the codes put them under what it can. The surface does not encode, so the
-    # game's last stage writes sRGB-encoded values itself, which renderer_is_srgb
-    # tells it.
+    # the codes put them under what it can. But the format does not encode, and
+    # boom's own shaders write linear values for the surface to encode, so only
+    # an app whose last stage encodes may have it. renderer_is_srgb tells it
+    # which it got.
     var i: u32 = 0;
-    for (i < cap) {
-        val ten: bool = formats[i].format == vk.FORMAT_A2B10G10R10_UNORM_PACK32
-            || formats[i].format == vk.FORMAT_A2R10G10B10_UNORM_PACK32;
-        if (ten && formats[i].colorSpace == vk.COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            ret res[vk.SurfaceFormatKHR, Error].ok{formats[i]};
+    if (sel surface.ten_bit) {
+        for (i < count) {
+            val ten: bool = formats[i].format == vk.FORMAT_A2B10G10R10_UNORM_PACK32
+                || formats[i].format == vk.FORMAT_A2R10G10B10_UNORM_PACK32;
+            if (ten && formats[i].colorSpace == vk.COLOR_SPACE_SRGB_NONLINEAR_KHR) { ret i; }
+            i = i + 1;
         }
-        i = i + 1;
     }
 
-    # AN sRGB SURFACE IS WHAT MAKES THE COLOUR PIPELINE CLOSE otherwise. Textures
-    # are sampled through sRGB image formats, so the shader works in linear
-    # light; an sRGB surface format is what encodes the result on write. Either
+    # AN sRGB SURFACE IS WHAT MAKES THE COLOUR PIPELINE CLOSE. Textures are
+    # sampled through sRGB image formats, so the shader works in linear light,
+    # and an sRGB surface format is what encodes the result on write. Either
     # variant does that, and every desktop driver offers one, so both are
     # preferred over whatever happens to be first.
     i = 0;
-    for (i < cap) {
+    for (i < count) {
         if (formats[i].format == vk.FORMAT_B8G8R8A8_SRGB
             || formats[i].format == vk.FORMAT_R8G8B8A8_SRGB) {
-            ret res[vk.SurfaceFormatKHR, Error].ok{formats[i]};
+            ret i;
         }
         i = i + 1;
     }
 
     # A surface offering no sRGB format at all. Taking the first one keeps the
-    # renderer working; it does not encode, so colours come out darker than
-    # authored. Reporting it is the caller's job, since there is nothing better
-    # to do about it here.
-    ret res[vk.SurfaceFormatKHR, Error].ok{formats[0]};
+    # renderer working. It does not encode, so colours come out darker than
+    # authored, and renderer_is_srgb is how the app learns it.
+    ret 0;
 }
 
 # Whether a surface format encodes sRGB on write.
@@ -869,4 +882,23 @@ pub fun vk_dnit(v: *Vk) {
     vk.vkDestroySurfaceKHR(v.instance, v.surface, nil);
     vk.vkDestroyInstance(v.instance, nil);
     v.ready = false;
+}
+
+test choose_format__ten_bit_only_when_asked {
+    var offered: [3]vk.SurfaceFormatKHR;
+    offered[0].format     = vk.FORMAT_B8G8R8A8_UNORM;
+    offered[0].colorSpace = vk.COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    offered[1].format     = vk.FORMAT_A2B10G10R10_UNORM_PACK32;
+    offered[1].colorSpace = vk.COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    offered[2].format     = vk.FORMAT_B8G8R8A8_SRGB;
+    offered[2].colorSpace = vk.COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (choose_format(?offered[0], 3, Surface.encoded{}) != 2) { ret 1; }
+    if (choose_format(?offered[0], 3, Surface.ten_bit{}) != 1) { ret 2; }
+    # ten bits not offered falls back to the encoding format
+    offered[1].format = vk.FORMAT_R8G8B8A8_UNORM;
+    if (choose_format(?offered[0], 3, Surface.ten_bit{}) != 2) { ret 3; }
+    # nothing that encodes is the first format offered
+    offered[2].format = vk.FORMAT_R8G8B8A8_UNORM;
+    if (choose_format(?offered[0], 3, Surface.encoded{}) != 0) { ret 4; }
+    ret 0;
 }

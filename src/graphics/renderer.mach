@@ -347,8 +347,8 @@ rec PendingMeshUpload {
 # draws:       draw calls recorded this frame, after batching
 # barriers:    storage barriers recorded this frame, two per dispatch, update,
 #              batch and readback
-# srgb:        whether the surface encodes sRGB on write; false means the colour
-#              pipeline is missing its final encode and output is dark
+# srgb:        whether the surface encodes sRGB on write; false means the app's
+#              last stage must encode, or output is dark
 # present:     the present mode that was asked for, which the surface may not have
 #              honoured; the one in use lives on the swapchain
 # passes:      passes begun and not yet ended, which compute may not interleave with
@@ -512,10 +512,9 @@ pub fun renderer_init_requiring(r: *Renderer, window: *Window, present: PresentM
 
     # The colour pipeline assumes the sRGB encode happens exactly once, at the
     # surface: textures are sampled through sRGB formats so the shader works in
-    # linear light. A surface offering no sRGB format leaves that encode out,
-    # and everything comes out darker than authored. Recording it rather than
-    # failing, because a dark window is better than no window and the caller
-    # can say so.
+    # linear light. A ten-bit surface the app asked for, or a surface offering
+    # no sRGB format, leaves that encode out. Recording it rather than failing,
+    # because the app either encodes itself or can say why the window is dark.
     r.srgb = format_is_srgb(r.swap.format);
 
     val samr: err[Error] = sampler_init(?r.nearest, ?r.vk, true);
@@ -618,12 +617,14 @@ pub fun renderer_init_requiring(r: *Renderer, window: *Window, present: PresentM
 
 # whether the surface encodes sRGB on write
 #
-# false means the driver offered no sRGB surface format, so the linear values
-# the shaders write reach the display un-encoded and everything looks darker
-# than it was authored. A draw list's colours are the exception: they are sRGB
-# and are decoded only when the surface encodes, so they display as authored
-# either way. Nothing can be done about it inside the renderer; a
-# game that wants to tell the player, or to log it, asks here.
+# false in two cases. The app asked for Surface.ten_bit and the surface offered
+# it, so the app's last stage writes sRGB-encoded values itself. Or the surface
+# offered no sRGB format at all, so the linear values boom's shaders write reach
+# the display un-encoded and everything looks darker than it was authored. A
+# draw list's colours are the exception: they are sRGB and are decoded only when
+# the surface encodes, so they display as authored either way. A game that
+# encodes itself asks here which surface it got, and one that does not asks to
+# tell the player or log it.
 # ---
 # r:   the renderer
 # ret: true when the colour pipeline is complete

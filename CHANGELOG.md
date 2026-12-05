@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Requirements.surface` picks the surface format. `Surface.encoded`, the default, is an eight-bit sRGB format that encodes on write. `Surface.ten_bit` asks for ten bits a channel where the surface offers them in an sRGB colour space and falls back to the encoding format where not. That format does not encode, so an app asking for it writes sRGB-encoded values from its last stage, and `renderer_is_srgb` says which surface it got (#368).
+
 ### Changed
+- The surface encodes sRGB by default again, as before #330. An app that relied on getting a 10-bit surface by default asks for it with `Surface.ten_bit` (#368).
 - `render_target_read` returns tightly packed RGBA8 in RGBA order for every attachment format that packs a texel in four bytes, converting the way a window capture does. A BGRA attachment comes back red first, a 10-bit one has its channels rounded to eight and its two alpha bits widened, and eight-bit alpha is kept as stored. rgba16_float and rgba32_float are still refused with `readback_format` (#366).
 - A window capture of a surface whose format does not pack a texel in four bytes is refused with `readback_format` instead of being read as eight-bit RGBA (#366).
 
@@ -16,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A read of a default render target on a 10-bit surface is no longer refused, so the demos that read one run there (#366).
+- boom no longer picks a 10-bit surface on its own, where its built-in shaders, which leave the sRGB encode to the surface, drew everything too dark (#368).
 
 ## [0.54.0] - 2026-12-05
 
