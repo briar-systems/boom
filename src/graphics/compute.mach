@@ -57,6 +57,7 @@ use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.feature.Feature;
+use boom.graphics.feature.ShaderStage;
 use boom.graphics.feature.features_has;
 use boom.graphics.frame.MAX_FRAMES_IN_FLIGHT;
 use boom.graphics.limits.IMAGE_BASE;
@@ -71,7 +72,7 @@ use boom.graphics.pipeline.storage_bindings_fit;
 use boom.graphics.pipeline.storage_set_layout;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
-use boom.graphics.spirv.COMPUTE_ENTRY;
+use boom.graphics.spirvread.COMPUTE_ENTRY;
 use boom.graphics.vk.Vk;
 use boom.graphics.vk.vk_release;
 use boom.graphics.volume.Volume;
@@ -556,7 +557,7 @@ pub fun compute(c: *Compute, d: *Device, spv: *u8, len: usize) err[Error] {
     }
 
     var module: vk.ShaderModule;
-    val mr:     err[Error] = shader_module(v, spv, len, ?module);
+    val mr:     err[Error] = shader_module(v, spv, len, ShaderStage.compute{}, ?module);
     if (sel mr.err) {
         compute_release(c, v, Release.now{});
         ret mr;
