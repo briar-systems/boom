@@ -125,6 +125,53 @@ pub fun image_format_rgba8(format: i32) bool {
         || format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM;
 }
 
+# Whether a format packs a texel in four bytes that image_texels_rgba8 converts.
+pub fun image_format_packs_rgba8(format: i32) bool {
+    ret image_format_rgba8(format)
+        || format == vk.FORMAT_A2B10G10R10_UNORM_PACK32 || format == vk.FORMAT_A2R10G10B10_UNORM_PACK32;
+}
+
+# Convert texels packed four bytes each into RGBA, eight bits a channel.
+#
+# The one conversion a readback hands back RGBA8 through, a window capture and a
+# render target read alike. Each texel is read as a little-endian word before
+# its bytes are written, so src and out may be the same buffer. Neither needs
+# any alignment. Ten-bit channels round to eight, and blue-first formats are
+# unswapped.
+# ---
+# src:    texels in format, four bytes each
+# out:    destination for texels * 4 bytes, which may be src
+# texels: how many
+# format: one image_format_packs_rgba8 accepts
+# opaque: whether alpha is forced to 255, for a surface whose alpha means
+#         nothing, rather than kept (eight bits as stored, a 10-bit format's two
+#         widened to eight)
+pub fun image_texels_rgba8(src: *u8, out: *u8, texels: usize, format: i32, opaque: bool) {
+    val ten:  bool = format == vk.FORMAT_A2B10G10R10_UNORM_PACK32 || format == vk.FORMAT_A2R10G10B10_UNORM_PACK32;
+    val blue: bool = format == vk.FORMAT_A2R10G10B10_UNORM_PACK32
+        || format == vk.FORMAT_B8G8R8A8_SRGB || format == vk.FORMAT_B8G8R8A8_UNORM;
+    var k: usize = 0;
+    for (k < texels) {
+        val b: usize = k * 4;
+        val w: u32   = src[b]::u32 | (src[b + 1]::u32 << 8) | (src[b + 2]::u32 << 16) | (src[b + 3]::u32 << 24);
+        var c: [4]u32;
+        if (ten) {
+            c = [4]u32{w & 1023, (w >> 10) & 1023, (w >> 20) & 1023, w >> 30};
+            c = [4]u32{(c[0] * 255 + 511) / 1023, (c[1] * 255 + 511) / 1023, (c[2] * 255 + 511) / 1023, c[3] * 85};
+        }
+        or {
+            c = [4]u32{w & 255, (w >> 8) & 255, (w >> 16) & 255, w >> 24};
+        }
+        if (blue)   { c = [4]u32{c[2], c[1], c[0], c[3]}; }
+        if (opaque) { c[3] = 255; }
+        out[b]     = c[0]::u8;
+        out[b + 1] = c[1]::u8;
+        out[b + 2] = c[2]::u8;
+        out[b + 3] = c[3]::u8;
+        k          = k + 1;
+    }
+}
+
 # The tightly packed raw byte size of an image, or none for an unsupported
 # readback format.
 pub fun image_raw_bytes(i: *Image) opt[usize] {
@@ -901,6 +948,29 @@ test format_rgba8__only_eight_bit_channels {
     # a 10-bit pack is four bytes a texel without being eight-bit channels
     if (image_format_rgba8(vk.FORMAT_A2B10G10R10_UNORM_PACK32)) { ret 3; }
     if (image_format_rgba8(vk.FORMAT_R16G16B16A16_SFLOAT))      { ret 4; }
+    ret 0;
+}
+
+#[testing]
+fun texel_is(format: i32, opaque: bool, word: u32, r: u8, g: u8, b: u8, a: u8) bool {
+    var px: [4]u8 = [4]u8{word::u8, (word >> 8)::u8, (word >> 16)::u8, (word >> 24)::u8};
+    image_texels_rgba8(?px[0], ?px[0], 1, format, opaque);
+    ret px[0] == r && px[1] == g && px[2] == b && px[3] == a;
+}
+
+test texels_rgba8__every_four_byte_format {
+    # red 1023, green 512, blue 0, alpha 2 of 3, red in the low bits
+    val abgr: u32 = (2 << 30) | (0 << 20) | (512 << 10) | 1023;
+    if (!texel_is(vk.FORMAT_A2B10G10R10_UNORM_PACK32, false, abgr, 255, 128, 0, 170)) { ret 1; }
+    if (!texel_is(vk.FORMAT_A2B10G10R10_UNORM_PACK32, true, abgr, 255, 128, 0, 255))  { ret 2; }
+    # the same word read blue lowest
+    if (!texel_is(vk.FORMAT_A2R10G10B10_UNORM_PACK32, false, abgr, 0, 128, 255, 170))   { ret 3; }
+    if (!texel_is(vk.FORMAT_A2R10G10B10_UNORM_PACK32, false, 3 << 30, 0, 0, 0, 255))    { ret 4; }
+    if (!texel_is(vk.FORMAT_R8G8B8A8_UNORM, false, 0x40302010, 0x10, 0x20, 0x30, 0x40)) { ret 5; }
+    if (!texel_is(vk.FORMAT_B8G8R8A8_SRGB, false, 0x40302010, 0x30, 0x20, 0x10, 0x40))  { ret 6; }
+    if (!texel_is(vk.FORMAT_B8G8R8A8_UNORM, true, 0x40302010, 0x30, 0x20, 0x10, 0xff))  { ret 7; }
+    if (!image_format_packs_rgba8(vk.FORMAT_A2R10G10B10_UNORM_PACK32))                  { ret 8; }
+    if (image_format_packs_rgba8(vk.FORMAT_R16G16B16A16_SFLOAT))                        { ret 9; }
     ret 0;
 }
 
