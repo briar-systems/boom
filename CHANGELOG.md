@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Feature.vertex_pipeline_stores_and_atomics` and `Feature.fragment_stores_and_atomics`, which let a vertex or a fragment stage hold a storage buffer or storage image it may write. They license no SPIR-V capability but a `Usage`, the second thing a `Feature` may license, which boom reads from the module instead of finding it declared (#374).
+- `ShaderError.usage`, carrying an `UnlicensedUsage`: the `Usage` a module was refused for, which `usage_name` names, and the `Feature` that allows it (#374).
+
+### Changed
+- A vertex or fragment module that holds a storage buffer or storage image not decorated `NonWritable` is refused with `ShaderError.usage` unless the device was created with that stage's feature. An app whose vertex or fragment stage writes storage asks for the feature in `Requirements.features` or `Requirements.wanted`. Storage a stage only reads, and a compute stage, are unaffected (#374).
+- `shader_module` takes the `ShaderStage` the module is created for (#374).
+
+### Fixed
+- A vertex or fragment stage that may write storage no longer reaches a driver on a device created without `vertexPipelineStoresAndAtomics` or `fragmentStoresAndAtomics`, which was invalid usage a driver might honour or not (#374).
+
 ## [0.55.0] - 2026-12-05
 
 ### Added

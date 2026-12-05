@@ -494,6 +494,15 @@ what each API version grants every device is on without asking. The features,
 the capabilities each allows and how a new one is declared are in
 `boom.graphics.feature`.
 
+Two features license no capability. `Feature.vertex_pipeline_stores_and_atomics`
+and `Feature.fragment_stores_and_atomics` let a vertex or a fragment stage hold
+a storage buffer or storage image it may write, and without its feature such a
+module is refused with `ShaderError.usage`, whose `UnlicensedUsage` carries the
+`Usage` (`usage_name`) and the `Feature` to ask for. Storage a stage only
+reads needs neither: the Mach toolchain decorates a binding `NonWritable` when
+nothing stores through it, and a `"readonly"` qualifier makes a stray store a
+compile error. A compute stage writes storage on any device.
+
 ```mach
 # once
 var step: gfx.Compute;
