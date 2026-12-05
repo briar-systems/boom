@@ -454,6 +454,15 @@ or read texel by texel at `IMAGE_BASE` (16) plus its place in the list, and a
 sampled one at `SAMPLED_BASE` (20) plus its place, up to `MAX_IMAGE_BINDINGS`
 and `MAX_SAMPLED_BINDINGS`.
 
+**A device feature a game's shaders need is one it requires.** boom creates
+the device with every optional feature off, except `bufferDeviceAddress`
+where the device offers it, so a stage that declares a capability past
+`Shader` names its feature in the `Requirements` it passes to
+`renderer_init_requiring`. A device lacking it is never picked, and
+`renderer_limits` reports what the device was created with. A stage using
+64-bit integers is built for a SPIR-V target whose `ext` holds `"Int64"`, and
+the game sets `req.shader_int64 = true` on `requirements_none()`.
+
 ```mach
 # once
 var step: gfx.Compute;
