@@ -486,8 +486,13 @@ module boom is handed is checked against that set before any driver sees it:
 one declaring a capability the device was not created with a feature for, such
 as `Int64` without `shaderInt64`, is refused with `ShaderError.capability`,
 whose `Unlicensed` carries the capability (`capability_name`) and the
-`Feature` that would allow it. The features boom knows, the capabilities each
-allows and how a new one is declared are in `boom.graphics.feature`.
+`Feature` that would allow it. boom knows every Vulkan 1.0, 1.1 and 1.2 core
+feature that licenses a capability a vertex, fragment or compute stage may
+declare, each named as Vulkan names it in snake case (`Feature.shader_float64`,
+`Feature.storage_buffer16_bit_access`, `Feature.vulkan_memory_model`), and
+what each API version grants every device is on without asking. The features,
+the capabilities each allows and how a new one is declared are in
+`boom.graphics.feature`.
 
 ```mach
 # once
