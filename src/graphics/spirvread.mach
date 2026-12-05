@@ -34,12 +34,17 @@ pub val SPV_MAGIC:        u32   = 0x07230203;
 pub val SPV_HEADER_WORDS: usize = 5;
 
 # The opcodes this reader decodes.
-pub val OP_CAPABILITY:      u32 = 17;
-pub val OP_TYPE_STRUCT:     u32 = 30;
-pub val OP_TYPE_POINTER:    u32 = 32;
-pub val OP_VARIABLE:        u32 = 59;
-pub val OP_DECORATE:        u32 = 71;
-pub val OP_MEMBER_DECORATE: u32 = 72;
+pub val OP_CAPABILITY:         u32 = 17;
+pub val OP_TYPE_VOID:          u32 = 19;
+pub val OP_TYPE_IMAGE:         u32 = 25;
+pub val OP_TYPE_ARRAY:         u32 = 28;
+pub val OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+pub val OP_TYPE_STRUCT:        u32 = 30;
+pub val OP_TYPE_POINTER:       u32 = 32;
+pub val OP_TYPE_FUNCTION:      u32 = 33;
+pub val OP_VARIABLE:           u32 = 59;
+pub val OP_DECORATE:           u32 = 71;
+pub val OP_MEMBER_DECORATE:    u32 = 72;
 
 # The decorations this reader looks for.
 pub val DEC_BLOCK:          u32 = 2;
@@ -51,8 +56,14 @@ pub val DEC_DESCRIPTOR_SET: u32 = 34;
 pub val DEC_OFFSET:         u32 = 35;
 
 # The storage classes a descriptor is bound in.
-pub val CLASS_UNIFORM:        u32 = 2;
-pub val CLASS_STORAGE_BUFFER: u32 = 12;
+pub val CLASS_UNIFORM_CONSTANT: u32 = 0;
+pub val CLASS_UNIFORM:          u32 = 2;
+pub val CLASS_STORAGE_BUFFER:   u32 = 12;
+
+# The image dimension of an input attachment, and the Sampled operand of an
+# image used with no sampler.
+pub val DIM_SUBPASS_DATA: u32 = 6;
+pub val SAMPLED_STORAGE:  u32 = 2;
 
 # The one capability every module may declare, and the only one boom's own
 # modules declare.
@@ -293,11 +304,99 @@ pub fun spv_variable_class(m: *u8, len: usize, id: u32) opt[u32] {
 # and a read-write binding, so both answer yes.
 pub fun spv_is_storage_buffer(m: *u8, len: usize, id: u32) bool {
     val class: opt[u32] = spv_variable_class(m, len, id);
-    if (sel class.none)                     { ret false; }
-    if (class.some == CLASS_STORAGE_BUFFER) { ret true; }
-    if (class.some != CLASS_UNIFORM)        { ret false; }
-    val t: opt[u32] = spv_pointed_type(m, len, id);
-    ret sel t.some && spv_has_decoration(m, len, t.some, DEC_BUFFER_BLOCK);
+    ret sel class.some && spv_storage_buffer_in(m, len, id, class.some);
+}
+
+# whether a variable of a storage class is a storage buffer
+fun spv_storage_buffer_in(m: *u8, len: usize, id: u32, class: u32) bool {
+    if (class == CLASS_STORAGE_BUFFER) { ret true; }
+    if (class != CLASS_UNIFORM)        { ret false; }
+    val t: opt[usize] = spv_held_type(m, len, id);
+    ret sel t.some && spv_has_decoration(m, len, spv_word(m, t.some + 1), DEC_BUFFER_BLOCK);
+}
+
+# Whether a variable of a storage class is a storage image or a storage texel
+# buffer: an image used with no sampler. An input attachment is one too, in a
+# dimension of its own, and is only ever read.
+fun spv_storage_image_in(m: *u8, len: usize, id: u32, class: u32) bool {
+    if (class != CLASS_UNIFORM_CONSTANT) { ret false; }
+    val t: opt[usize] = spv_held_type(m, len, id);
+    if (sel t.none) { ret false; }
+    # OpTypeImage: result id, sampled type, dim, depth, arrayed, ms, sampled.
+    if (spv_op(m, t.some) != OP_TYPE_IMAGE || spv_len(m, t.some) < 8) { ret false; }
+    ret spv_word(m, t.some + 7) == SAMPLED_STORAGE && spv_word(m, t.some + 3) != DIM_SUBPASS_DATA;
+}
+
+# Whether a storage variable may only be read.
+#
+# TWO SPELLINGS HERE TOO. NonWritable sits on the variable, which is how the
+# Mach toolchain writes it, or on every member of the variable's block, which is
+# how glslang writes a readonly buffer.
+fun spv_is_read_only(m: *u8, len: usize, id: u32) bool {
+    if (spv_has_decoration(m, len, id, DEC_NON_WRITABLE)) { ret true; }
+    val t: opt[usize] = spv_held_type(m, len, id);
+    if (sel t.none)                          { ret false; }
+    if (spv_op(m, t.some) != OP_TYPE_STRUCT) { ret false; }
+    # OpTypeStruct: result id, then a type id per member.
+    val members: usize = spv_len(m, t.some) - 2;
+    var i:       usize = 0;
+    for (i < members) {
+        if (!spv_member_has_decoration(m, len, spv_word(m, t.some + 1), i::u32, DEC_NON_WRITABLE)) { ret false; }
+        i = i + 1;
+    }
+    ret members != 0;
+}
+
+# Whether a module holds a storage buffer, storage image or storage texel buffer
+# that is not read-only.
+#
+# THE DECORATION IS THE QUESTION, NOT THE STORES. Vulkan lets a vertex or
+# fragment stage hold such a variable only on a device with
+# vertexPipelineStoresAndAtomics or fragmentStoresAndAtomics on, whether or not
+# any instruction writes through it, so nothing here looks for one.
+#
+# Every variable the module declares counts, reached by the stage's entry point
+# or not, as every binding counts in spv_bindings_list.
+pub fun spv_writable_storage(m: *u8, len: usize) bool {
+    if (!spv_is_module(m, len)) { ret false; }
+
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret false; }
+        # OpVariable: result type, result id, storage class. A function's own
+        # variables are in neither class asked about, so they cost no search.
+        if (spv_op(m, at) == OP_VARIABLE && n >= 4) {
+            val id:    u32 = spv_word(m, at + 2);
+            val class: u32 = spv_word(m, at + 3);
+            if ((spv_storage_buffer_in(m, len, id, class) || spv_storage_image_in(m, len, id, class))
+                && !spv_is_read_only(m, len, id)) {
+                ret true;
+            }
+        }
+        at = at + n;
+    }
+    ret false;
+}
+
+# Whether an operand-less decoration was applied to a member of a struct id.
+fun spv_member_has_decoration(m: *u8, len: usize, struct_id: u32, member: u32, decoration: u32) bool {
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret false; }
+        # OpMemberDecorate: struct id, member index, decoration.
+        if (spv_op(m, at) == OP_MEMBER_DECORATE && n >= 4
+            && spv_word(m, at + 1) == struct_id
+            && spv_word(m, at + 2) == member
+            && spv_word(m, at + 3) == decoration) {
+            ret true;
+        }
+        at = at + n;
+    }
+    ret false;
 }
 
 # How many Offset decorations a struct's members carry, and the largest offset.
@@ -379,6 +478,47 @@ fun spv_pointed_type(m: *u8, len: usize, v: u32) opt[u32] {
     ret spv_pointee(m, len, p.some);
 }
 
+# Where the instruction declaring a type id begins.
+#
+# Every type instruction from OpTypeVoid to OpTypeFunction states its result id
+# first, so one search finds any of them.
+fun spv_type_at(m: *u8, len: usize, id: u32) opt[usize] {
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[usize].none{}; }
+        val op: u32 = spv_op(m, at);
+        if (op >= OP_TYPE_VOID && op <= OP_TYPE_FUNCTION && n >= 2 && spv_word(m, at + 1) == id) {
+            ret opt[usize].some{at};
+        }
+        at = at + n;
+    }
+    ret opt[usize].none{};
+}
+
+# Where the type a variable holds is declared, past any arrays of it.
+#
+# A binding may be an array of blocks or of images, and what it is bound as is
+# the element. A type is declared before the array of it, which is what ends
+# the walk on a module that is not well-formed.
+fun spv_held_type(m: *u8, len: usize, v: u32) opt[usize] {
+    val p: opt[u32] = spv_pointed_type(m, len, v);
+    if (sel p.none) { ret opt[usize].none{}; }
+    var id:     u32   = p.some;
+    var before: usize = len / 4;
+    for {
+        val at: opt[usize] = spv_type_at(m, len, id);
+        if (sel at.none)       { ret at; }
+        if (at.some >= before) { ret opt[usize].none{}; }
+        val op: u32 = spv_op(m, at.some);
+        # OpTypeArray and OpTypeRuntimeArray: result id, element type.
+        if ((op != OP_TYPE_ARRAY && op != OP_TYPE_RUNTIME_ARRAY) || spv_len(m, at.some) < 3) { ret at; }
+        id     = spv_word(m, at.some + 2);
+        before = at.some;
+    }
+}
+
 # The struct describing the block bound at a descriptor set and binding.
 #
 # Walked from the binding rather than found by looking for the module's one
@@ -425,6 +565,79 @@ pub fun spv_max_array_stride(m: *u8, len: usize) u32 {
 }
 
 # --------------------------------------------------------------------- tests
+
+# little-endian bytes of a module's words, for a test to hand a reader
+#[testing]
+pub fun spv_pack(words: *u32, count: usize, out: *u8) usize {
+    var w: usize = 0;
+    for (w < count) {
+        out[w * 4]     = (words[w] & 0xff)::u8;
+        out[w * 4 + 1] = ((words[w] >> 8) & 0xff)::u8;
+        out[w * 4 + 2] = ((words[w] >> 16) & 0xff)::u8;
+        out[w * 4 + 3] = ((words[w] >> 24) & 0xff)::u8;
+        w              = w + 1;
+    }
+    ret count * 4;
+}
+
+# one instruction of an opcode and its operands, written at a word offset;
+# returns the offset past it
+#[testing]
+fun spv_emit(w: *[32]u32, at: usize, op: u32, va: ...) usize {
+    var n: usize = at + 1;
+    $each a in va {
+        w[0][n] = a::u32;
+        n       = n + 1;
+    }
+    w[0][at] = ((n - at)::u32 << 16) | op;
+    ret n;
+}
+
+# A module of a header, Shader and one storage variable, id 3.
+# ---
+# image:    a storage image, rather than a buffer block in the pre-1.3 spelling
+# variable: NonWritable on the variable
+# members:  NonWritable on the block's one member
+# out:      where its bytes go
+# ret:      its length in bytes
+#[testing]
+pub fun module_storing(image: bool, variable: bool, members: bool, out: *[128]u8) usize {
+    var w: [32]u32;
+    w[0] = SPV_MAGIC;
+    w[1] = 0x00010000;
+    w[3] = 5;
+    var n: usize = spv_emit(?w, SPV_HEADER_WORDS, OP_CAPABILITY, CAP_SHADER);
+    if (variable) { n = spv_emit(?w, n, OP_DECORATE, 3, DEC_NON_WRITABLE); }
+    if (image) {
+        n = spv_emit(?w, n, OP_TYPE_IMAGE, 1, 4, 1, 0, 0, 0, SAMPLED_STORAGE, 4);
+        n = spv_emit(?w, n, OP_TYPE_POINTER, 2, CLASS_UNIFORM_CONSTANT, 1);
+        n = spv_emit(?w, n, OP_VARIABLE, 2, 3, CLASS_UNIFORM_CONSTANT);
+    }
+    or {
+        if (members) { n = spv_emit(?w, n, OP_MEMBER_DECORATE, 1, 0, DEC_NON_WRITABLE); }
+        n = spv_emit(?w, n, OP_DECORATE, 1, DEC_BUFFER_BLOCK);
+        n = spv_emit(?w, n, OP_TYPE_STRUCT, 1, 4);
+        n = spv_emit(?w, n, OP_TYPE_POINTER, 2, CLASS_UNIFORM, 1);
+        n = spv_emit(?w, n, OP_VARIABLE, 2, 3, CLASS_UNIFORM);
+    }
+    ret spv_pack(?w[0], n, ?out[0][0]);
+}
+
+test spv_writable_storage__decoration_decides {
+    var m:   [128]u8;
+    var len: usize = module_storing(false, false, false, ?m);
+    if (!spv_writable_storage(?m[0], len)) { ret 1; }
+    len = module_storing(false, true, false, ?m);
+    if (spv_writable_storage(?m[0], len)) { ret 2; }
+    # on every member of the block rather than on the variable
+    len = module_storing(false, false, true, ?m);
+    if (spv_writable_storage(?m[0], len)) { ret 3; }
+    len = module_storing(true, false, false, ?m);
+    if (!spv_writable_storage(?m[0], len)) { ret 4; }
+    len = module_storing(true, true, false, ?m);
+    if (spv_writable_storage(?m[0], len)) { ret 5; }
+    ret 0;
+}
 
 test spv_is_module__refuses_non_modules {
     # Every reader below returns an empty answer for a non-module, so a check
