@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `render_target_read` returns tightly packed RGBA8 in RGBA order for every attachment format that packs a texel in four bytes, converting the way a window capture does. A BGRA attachment comes back red first, a 10-bit one has its channels rounded to eight and its two alpha bits widened, and eight-bit alpha is kept as stored. rgba16_float and rgba32_float are still refused with `readback_format` (#366).
+- A window capture of a surface whose format does not pack a texel in four bytes is refused with `readback_format` instead of being read as eight-bit RGBA (#366).
+
+### Removed
+- `render_target_bgra`, since a target read is always RGBA (#366).
+
+### Fixed
+- A read of a default render target on a 10-bit surface is no longer refused, so the demos that read one run there (#366).
+
 ## [0.54.0] - 2026-12-05
 
 ### Added
