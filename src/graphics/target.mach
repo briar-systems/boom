@@ -32,11 +32,12 @@ use boom.graphics.image.depth_attachment_init;
 use boom.graphics.image.depth_attachment_release;
 use boom.graphics.image.format_features;
 use boom.graphics.image.image_format_bytes;
-use boom.graphics.image.image_format_rgba8;
+use boom.graphics.image.image_format_packs_rgba8;
 use boom.graphics.image.image_init;
 use boom.graphics.image.image_raw_bytes;
 use boom.graphics.image.image_read;
 use boom.graphics.image.image_release;
+use boom.graphics.image.image_texels_rgba8;
 use boom.graphics.image.image_transition;
 use boom.graphics.pass.MAX_COLOR_ATTACHMENTS;
 use boom.graphics.pass.PassCompatibility;
@@ -430,9 +431,10 @@ pub fun render_target_raw_bytes_at(t: *RenderTarget, i: usize) opt[usize] {
 
 # copy the target's rendered pixels back to host memory, as tightly packed RGBA8
 #
-# The bytes are in the first colour attachment's eight-bit format. A surface
-# target may be B8G8R8A8 or R8G8B8A8; render_target_bgra reports which. Every
-# other format, a 10-bit surface's included, is refused here and read with
+# The bytes are the first colour attachment's, red first whatever order the
+# attachment stores. Eight-bit channels and alpha come back as stored, and a
+# 10-bit surface's channels round to eight with its two alpha bits widened.
+# rgba16_float and rgba32_float are refused here and read with
 # render_target_read_raw_at instead.
 #
 # A DEBUGGING AND TOOLING FACILITY, NOT A FRAME OPERATION. The read drains the
@@ -459,17 +461,21 @@ pub fun render_target_read(d: *Device, t: *RenderTarget, out: *u8, len: usize) e
     if (!t.ready) {
         ret err[Error].err{Error.image{ImageError.not_created{}}};
     }
-    if (!image_format_rgba8(t.colors[0].image.format)) {
+    val format: i32 = t.colors[0].image.format;
+    if (!image_format_packs_rgba8(format)) {
         ret err[Error].err{Error.target{TargetError.readback_format{}}};
     }
-    ret image_read(?t.colors[0].image, d.vk, d.pool, out, len);
+    val r: err[Error] = image_read(?t.colors[0].image, d.vk, d.pool, out, len);
+    if (sel r.err) { ret r; }
+    image_texels_rgba8(out, out, t.colors[0].image.width::usize * t.colors[0].image.height::usize, format, false);
+    ret r;
 }
 
 # Copy one attachment back in its native packed format.
 #
 # The bytes are the attachment's texels as the GPU stores them:
 # rgba8_srgb, rgba8_unorm and an eight-bit surface occupy four bytes per texel,
-# one per channel, in the order render_target_bgra reports for a surface.
+# one per channel, red first for R8G8B8A8 and blue first for B8G8R8A8.
 # A 10-bit surface occupies four bytes per texel as one little-endian u32 with
 # two bits of alpha above three 10-bit channels, red lowest for A2B10G10R10 and
 # blue lowest for A2R10G10B10.
@@ -496,16 +502,6 @@ pub fun render_target_read_raw_at(d: *Device, t: *RenderTarget, i: usize,
         ret err[Error].err{Error.target{TargetError.attachment{i}}};
     }
     ret image_read(?t.colors[i].image, d.vk, d.pool, out, len);
-}
-
-# whether a target's pixels come back blue-green-red-alpha rather than RGBA
-#
-# The order follows the surface format, which is the surface's choice and not
-# boom's. Exposed rather than assumed, because a caller that guesses gets a
-# picture with red and blue swapped and no diagnostic.
-pub fun render_target_bgra(t: *RenderTarget) bool {
-    ret t.colors[0].image.format == vk.FORMAT_B8G8R8A8_SRGB
-        || t.colors[0].image.format == vk.FORMAT_B8G8R8A8_UNORM;
 }
 
 # release the target's images, render pass, and framebuffer
@@ -625,10 +621,10 @@ test render_target_read__refused_before_drain {
     if (!sel raw.some)  { ret 6; }
     if (raw.some != 32) { ret 7; }
 
-    # a 10-bit surface is four bytes a texel without being eight-bit channels
+    # a 10-bit surface packs four bytes a texel, which the read converts
     t.formats[0]             = RenderFormat.surface{};
     t.colors[0].image.format = vk.FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (!refused(render_target_read(?d, ?t, ?out[0], 16))) { ret 8; }
+    if (!image_format_packs_rgba8(t.colors[0].image.format)) { ret 8; }
     val packed: opt[usize] = render_target_raw_bytes_at(?t, 0);
     if (!sel packed.some)  { ret 9; }
     if (packed.some != 16) { ret 10; }

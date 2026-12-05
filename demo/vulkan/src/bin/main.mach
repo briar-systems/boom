@@ -133,6 +133,11 @@ val SPRITE_SIZE: usize = 64;
 val LIGHT_R:     u8    = 160;
 val DARK_R:      u8    = 100;
 
+# Channel offsets into a pixel of a readback, which is RGBA whatever the surface packs.
+val RED:   usize = 0;
+val GREEN: usize = 1;
+val BLUE:  usize = 2;
+
 # One channel of one pixel of a packed readback.
 fun channel(shot: *u8, width: usize, x: usize, y: usize, c: usize) u8 {
     ret shot[(y * width + x) * 4 + c];
@@ -147,18 +152,11 @@ fun channel(shot: *u8, width: usize, x: usize, y: usize, c: usize) u8 {
 # the sprite is the checker with both texels present. None of it is measured
 # from a prior run; every expectation follows from what the frame draws.
 # ---
-# shot: the readback, sw * sh * 4 bytes in the swapchain's order
+# shot: the readback, sw * sh * 4 bytes of RGBA
 # sw:   swapchain width in pixels
 # sh:   swapchain height in pixels
-# bgra: whether the bytes come blue first
 # ret:  whether the window shows the frame
-fun window_matches(shot: *u8, sw: usize, sh: usize, bgra: bool) bool {
-    var red:  usize = 0;
-    var blue: usize = 2;
-    if (bgra) {
-        red  = 2;
-        blue = 0;
-    }
+fun window_matches(shot: *u8, sw: usize, sh: usize) bool {
     # the composite covers min(WIDTH, sw) by min(HEIGHT, sh); a framebuffer
     # scaled beyond the logical size leaves the rest to the window clear
     var cw: usize = WIDTH::usize;
@@ -170,13 +168,13 @@ fun window_matches(shot: *u8, sw: usize, sh: usize, bgra: bool) bool {
         ret false;
     }
 
-    val corner_r: u8 = channel(shot, sw, cw - 2, ch - 2, red);
-    val corner_b: u8 = channel(shot, sw, cw - 2, ch - 2, blue);
+    val corner_r: u8 = channel(shot, sw, cw - 2, ch - 2, RED);
+    val corner_b: u8 = channel(shot, sw, cw - 2, ch - 2, BLUE);
     if (corner_r > COVERED_R || corner_b <= COVERED_R) {
         p.printlnf("FAIL window: the composite's corner is r {} b {}, not the scene clear", corner_r, corner_b);
         ret false;
     }
-    val centre_r: u8 = channel(shot, sw, cw / 2, ch / 2, red);
+    val centre_r: u8 = channel(shot, sw, cw / 2, ch / 2, RED);
     if (centre_r <= COVERED_R) {
         p.printlnf("FAIL window: the composite's centre is r {}; the cube is not there", centre_r);
         ret false;
@@ -188,7 +186,7 @@ fun window_matches(shot: *u8, sw: usize, sh: usize, bgra: bool) bool {
     for (y < SPRITE_EDGE + SPRITE_SIZE) {
         var x: usize = SPRITE_EDGE;
         for (x < SPRITE_EDGE + SPRITE_SIZE) {
-            val v: u8 = channel(shot, sw, x, y, red);
+            val v: u8 = channel(shot, sw, x, y, RED);
             if (v >= LIGHT_R) { light = light + 1; }
             if (v <= DARK_R)  { dark = dark + 1; }
             x = x + 1;
@@ -872,7 +870,7 @@ fun main(argc: i64, argv: **u8) i64 {
                 val sh:     usize = gfx.renderer_height(?r)::usize;
                 if (fail("renderer_capture", gfx.renderer_capture(?r, shot_w, bytes))) { ret 1; }
                 if (fail("renderer_end_frame", gfx.renderer_end_frame(?r)))            { ret 1; }
-                val matched: bool = window_matches(shot_w, sw, sh, gfx.renderer_window_bgra(?r));
+                val matched: bool = window_matches(shot_w, sw, sh);
                 allo.deallocate[u8](?a, shot_w, bytes);
                 if (!matched) { ret 1; }
                 p.printlnf("ok   window readback: {} by {} pixels show the frame", sw, sh);
@@ -938,13 +936,6 @@ fun main(argc: i64, argv: **u8) i64 {
         ret 1;
     }
 
-    # The red channel's byte offset. The colour attachment is in the surface's
-    # format, so on most drivers it comes back blue first. Guessing gets a
-    # picture with red and blue swapped and every check below reading the wrong
-    # channel.
-    var red: usize = 0;
-    if (gfx.render_target_bgra(?check)) { red = 2; }
-
     var covered: usize = 0;
     var min_x:   i32   = CHECK_W;
     var max_x:   i32   = 0 - 1;
@@ -957,7 +948,7 @@ fun main(argc: i64, argv: **u8) i64 {
         var px_i: i32 = 0;
         for (px_i < CHECK_W) {
             val o:  usize = (py::usize * CHECK_W::usize + px_i::usize) * 4;
-            val rv: u8    = shot[o + red];
+            val rv: u8    = shot[o + RED];
             if (rv > COVERED_R) {
                 covered = covered + 1;
                 if (px_i < min_x) { min_x = px_i; }
@@ -1060,7 +1051,7 @@ fun main(argc: i64, argv: **u8) i64 {
         if ((edge & 1) != 0) { ex = (CHECK_W - 1)::usize; }
         if ((edge & 2) != 0) { ey = (CHECK_H - 1)::usize; }
         val o: usize = (ey * CHECK_W::usize + ex) * 4;
-        if (shot[o + red] > COVERED_R) {
+        if (shot[o + RED] > COVERED_R) {
             p.println("FAIL check: a corner of the image is covered; the clear did not happen");
             gfx.render_target_delete(d, ?check);
             ret 1;
@@ -1177,10 +1168,6 @@ fun main(argc: i64, argv: **u8) i64 {
     var far_xf: gm.Transform = gm.transform_identity();
     far_xf.position = gm.vec3(0.0, 0.0, 0.0 - 0.6);
 
-    # Red and green are read out of the pixel by index, and the green channel is
-    # in the middle whichever way round the surface puts red and blue.
-    val green: usize = 1;
-
     var order: usize = 0;
     for (order < 2) {
         var painted: bool  = false;
@@ -1218,8 +1205,8 @@ fun main(argc: i64, argv: **u8) i64 {
         }
 
         val mid:   usize = ((CHECK_H::usize / 2) * CHECK_W::usize + CHECK_W::usize / 2) * 4;
-        val got_r: u8    = shot[mid + red];
-        val got_g: u8    = shot[mid + green];
+        val got_r: u8    = shot[mid + RED];
+        val got_g: u8    = shot[mid + GREEN];
         if (got_r <= got_g) {
             p.printlnf("FAIL depth: the centre is r {} g {} with draw order {}",
                 got_r, got_g, order);
@@ -1311,7 +1298,7 @@ fun main(argc: i64, argv: **u8) i64 {
         var sx_i: i32 = 0;
         for (sx_i < CHECK_W) {
             val o: usize = (sy::usize * CHECK_W::usize + sx_i::usize) * 4;
-            if (shot[o + red] > COVERED_R) {
+            if (shot[o + RED] > COVERED_R) {
                 s_covered = s_covered + 1;
                 if (sx_i < s_min_x) { s_min_x = sx_i; }
                 if (sx_i > s_max_x) { s_max_x = sx_i; }
@@ -1429,7 +1416,7 @@ fun main(argc: i64, argv: **u8) i64 {
         var ux: i32 = 0;
         for (ux < CHECK_W) {
             val o: usize = (uy::usize * CHECK_W::usize + ux::usize) * 4;
-            if (shot[o + red] > COVERED_R) {
+            if (shot[o + RED] > COVERED_R) {
                 u_cov = u_cov + 1;
                 if (ux < u_min_x) { u_min_x = ux; }
                 if (ux > u_max_x) { u_max_x = ux; }
@@ -1480,26 +1467,26 @@ fun main(argc: i64, argv: **u8) i64 {
     val lo_o: usize = ((UI_Y::usize + 2) * CHECK_W::usize + UI_X::usize + 2) * 4;
     val hi_o: usize = ((UI_Y::usize + UI_H::usize - 3) * CHECK_W::usize
         + UI_X::usize + UI_W::usize - 3) * 4;
-    if (shot[lo_o + red] == shot[hi_o + red]) {
+    if (shot[lo_o + RED] == shot[hi_o + RED]) {
         p.printlnf("FAIL triangles: both corners have red {}; the vertex colour was ignored",
-            shot[lo_o + red]);
+            shot[lo_o + RED]);
         gfx.render_target_delete(d, ?check);
         ret 1;
     }
     p.printlnf("ok   the vertex colour varies across the list: red {} against {}",
-        shot[lo_o + red], shot[hi_o + red]);
+        shot[lo_o + RED], shot[hi_o + RED]);
 
     # The check target is in the surface's format, so these are the bytes the
-    # window would hold. blit authors its colours for display, and a surface
-    # that encodes sRGB brightens a colour written through unchanged, which is
-    # how a #141417 backdrop came to display as #50555f. Whether or not the
-    # surface encodes, the authored bytes are what must come back.
-    val blue: usize = 2 - red;
-    if (shot[lo_o + red] != UI_LO_R || shot[lo_o + 1] != UI_GB || shot[lo_o + blue] != UI_GB
-        || shot[hi_o + red] != UI_HI_R || shot[hi_o + 1] != UI_GB || shot[hi_o + blue] != UI_GB) {
+    # window would hold, read back as RGBA. blit authors its colours for
+    # display, and a surface that encodes sRGB brightens a colour written
+    # through unchanged, which is how a #141417 backdrop came to display as
+    # #50555f. Whether or not the surface encodes, the authored bytes are what
+    # must come back.
+    if (shot[lo_o + RED] != UI_LO_R || shot[lo_o + GREEN] != UI_GB || shot[lo_o + BLUE] != UI_GB
+        || shot[hi_o + RED] != UI_HI_R || shot[hi_o + GREEN] != UI_GB || shot[hi_o + BLUE] != UI_GB) {
         p.printlnf("FAIL triangles: the list reads back as {} {} {} and {} {} {}; authored {} {} {} and {} {} {}",
-            shot[lo_o + red], shot[lo_o + 1], shot[lo_o + blue],
-            shot[hi_o + red], shot[hi_o + 1], shot[hi_o + blue],
+            shot[lo_o + RED], shot[lo_o + GREEN], shot[lo_o + BLUE],
+            shot[hi_o + RED], shot[hi_o + GREEN], shot[hi_o + BLUE],
             UI_LO_R, UI_GB, UI_GB, UI_HI_R, UI_GB, UI_GB);
         gfx.render_target_delete(d, ?check);
         ret 1;
