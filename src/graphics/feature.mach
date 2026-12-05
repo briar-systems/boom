@@ -36,7 +36,7 @@
 # two kinds, held side by side in Licenses. A capability is declared: the module
 # names it with OpCapability, and module_unlicensed looks each one up. A Usage
 # is something Vulkan asks a feature for that no capability names, so it is read
-# from the module instead: a vertex or fragment stage holding storage it may
+# from the module instead: a vertex or fragment stage using storage it may
 # write, which vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics
 # allow. Every entry licenses at least one of either, and a feature that
 # licenses only a usage is offered, asked for, enabled and reported unmet as
@@ -63,8 +63,13 @@
 # Apps name features by case, Feature.shader_int64{}, so a case is never
 # renamed or removed once released, and a new one changes no app's code.
 
+use boom.graphics.spirvread.FRAGMENT_ENTRY;
+use boom.graphics.spirvread.MODEL_FRAGMENT;
+use boom.graphics.spirvread.MODEL_VERTEX;
 use boom.graphics.spirvread.OP_CAPABILITY;
 use boom.graphics.spirvread.SPV_HEADER_WORDS;
+use boom.graphics.spirvread.Storing;
+use boom.graphics.spirvread.VERTEX_ENTRY;
 use boom.graphics.spirvread.module_storing;
 use boom.graphics.spirvread.spv_is_module;
 use boom.graphics.spirvread.spv_len;
@@ -133,7 +138,7 @@ pub val API_VERSION_1_3: u32 = 0x00403000;
 # shader_int16:                                     shaderInt16, Int16
 # shader_resource_min_lod:                          shaderResourceMinLod, MinLod
 # vertex_pipeline_stores_and_atomics:               vertexPipelineStoresAndAtomics, so a vertex stage may
-#                                                   hold storage it may write, Usage.vertex_stores
+#                                                   use storage it may write, Usage.vertex_stores
 # fragment_stores_and_atomics:                      fragmentStoresAndAtomics, so a fragment stage may,
 #                                                   Usage.fragment_stores
 # core_1_1:                                         what Vulkan 1.1 allows every device, DeviceGroup.
@@ -329,9 +334,9 @@ pub tag ShaderStage: u8 {
 # Something a module does that Vulkan asks a feature for and no SPIR-V
 # capability names, so it is read from the module rather than declared by it.
 # ---
-# vertex_stores:   created for the vertex stage, it holds a storage buffer or
-#                  storage image that is not NonWritable
-# fragment_stores: the same, created for the fragment stage
+# vertex_stores:   its vertex stage uses a storage buffer or storage image
+#                  that is not NonWritable
+# fragment_stores: its fragment stage does
 pub tag Usage: u8 {
     vertex_stores;
     fragment_stores;
@@ -1051,13 +1056,17 @@ fun unlicensed_usage(m: *u8, len: usize, stage: ShaderStage, enabled: FeatureSet
 
 # Whether a module created for a stage makes a usage.
 #
-# The whole module is taken as the stage's, as its bindings are: Vulkan asks
-# the stores features of the variables a stage's entry point reaches, and
-# nothing here follows one, so a variable only another stage of the same module
-# reaches counts too.
+# Vulkan asks the stores features of the storage a stage's entry point uses,
+# which is the one of the stage's execution model and of the name every boom
+# pipeline looks it up by. spv_writable_storage says how far a module of each
+# SPIR-V version lets that be known.
 fun makes(m: *u8, len: usize, stage: ShaderStage, u: Usage) bool {
-    if (sel u.vertex_stores)   { ret sel stage.vertex && spv_writable_storage(m, len); }
-    or (sel u.fragment_stores) { ret sel stage.fragment && spv_writable_storage(m, len); }
+    if (sel u.vertex_stores) {
+        ret sel stage.vertex && spv_writable_storage(m, len, MODEL_VERTEX, VERTEX_ENTRY);
+    }
+    or (sel u.fragment_stores) {
+        ret sel stage.fragment && spv_writable_storage(m, len, MODEL_FRAGMENT, FRAGMENT_ENTRY);
+    }
 }
 
 # what a usage is, as a line refusing a module says it
@@ -1333,11 +1342,11 @@ test module_unlicensed__each_capability_against_the_device {
 }
 
 test module_unlicensed__writable_storage_by_stage {
-    var m:    [128]u8;
+    var m:    [256]u8;
     val core: FeatureSet = features_with(features_none(), Feature.core_1_0{});
     val vert: FeatureSet = features_with(core, Feature.vertex_pipeline_stores_and_atomics{});
     val frag: FeatureSet = features_with(core, Feature.fragment_stores_and_atomics{});
-    var len:  usize      = module_storing(false, false, false, ?m);
+    var len:  usize      = module_storing(Storing{}, ?m);
     # each stage is refused until the device has its own feature, and names it
     if (!refused_for(module_unlicensed(?m[0], len, ShaderStage.vertex{}, frag), Usage.vertex_stores{},
         Feature.vertex_pipeline_stores_and_atomics{})) { ret 1; }
@@ -1350,9 +1359,26 @@ test module_unlicensed__writable_storage_by_stage {
     # a compute stage writes storage with neither
     if (refused(?m[0], len, core)) { ret 5; }
     # and storage a module only reads needs neither in any stage
-    len = module_storing(false, true, false, ?m);
+    len = module_storing(Storing{variable: true}, ?m);
     val rv: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, core);
     val rf: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.fragment{}, core);
     if (sel rv.some || sel rf.some) { ret 6; }
+    # from SPIR-V 1.4 a stage answers for the storage its own entry point lists
+    var own: Storing = Storing{modern: true, model: MODEL_VERTEX, name: VERTEX_ENTRY};
+    len = module_storing(own, ?m);
+    val other: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, core);
+    if (sel other.some) { ret 7; }
+    own.listed = true;
+    len        = module_storing(own, ?m);
+    if (!refused_for(module_unlicensed(?m[0], len, ShaderStage.vertex{}, core), Usage.vertex_stores{},
+        Feature.vertex_pipeline_stores_and_atomics{})) { ret 8; }
+    own.model = MODEL_FRAGMENT;
+    own.name  = FRAGMENT_ENTRY;
+    len       = module_storing(own, ?m);
+    if (!refused_for(module_unlicensed(?m[0], len, ShaderStage.fragment{}, core), Usage.fragment_stores{},
+        Feature.fragment_stores_and_atomics{})) { ret 9; }
+    # which is not the vertex stage's to answer for
+    val apart: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, core);
+    if (sel apart.some) { ret 10; }
     ret 0;
 }

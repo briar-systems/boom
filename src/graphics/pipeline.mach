@@ -40,8 +40,8 @@ use boom.graphics.pass.MAX_COLOR_ATTACHMENTS;
 use boom.graphics.pass.PassCompatibility;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
-use boom.graphics.spirv.FRAGMENT_ENTRY;
-use boom.graphics.spirv.VERTEX_ENTRY;
+use boom.graphics.spirvread.FRAGMENT_ENTRY;
+use boom.graphics.spirvread.VERTEX_ENTRY;
 use boom.graphics.spirvread.spv_bindings_list;
 use boom.graphics.spirvread.spv_is_module;
 use boom.graphics.storage.FRAME_STORAGE_BINDING;
@@ -1087,6 +1087,7 @@ use boom.graphics.limits.limits_from;
 use boom.graphics.limits.reported_none;
 use boom.graphics.require.Requirements;
 use boom.graphics.require.requirements_none;
+use boom.graphics.spirvread.Storing;
 use boom.graphics.spirvread.module_storing;
 use boom.graphics.vertex.SEMANTIC_COLOR_0;
 use boom.graphics.vertex.SEMANTIC_POSITION;
@@ -1299,8 +1300,8 @@ test module_allowed__words_header_and_capabilities {
     val other: err[Error] = module_allowed(?m[0], len, vertex, core);
     if (!(sel other.err && (sel other.err.shader && sel other.err.shader.not_spirv))) { ret 4; }
     # storage a vertex stage may write is refused as a usage, not a capability
-    var s:      [128]u8;
-    val slen:   usize      = module_storing(false, false, false, ?s);
+    var s:      [256]u8;
+    val slen:   usize      = module_storing(Storing{}, ?s);
     val stores: err[Error] = module_allowed(?s[0], slen, vertex, core);
     if (!(sel stores.err && (sel stores.err.shader && sel stores.err.shader.usage))) { ret 5; }
     ret 0;
