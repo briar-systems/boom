@@ -14,7 +14,8 @@
 
 use boom.graphics.feature.Feature;
 use boom.graphics.feature.FeatureSet;
-use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.Refusal;
+use boom.graphics.feature.ShaderStage;
 use boom.graphics.feature.features_enabled;
 use boom.graphics.feature.features_none;
 use boom.graphics.feature.features_with;
@@ -114,13 +115,16 @@ test spirv__modules_whole_and_shader_capability_only {
 }
 
 test spirv__modules_need_only_vulkan_1_0 {
-    # what the smallest device is created with allows every module boom ships
-    val core: FeatureSet = features_enabled(features_with(features_none(), Feature.core_1_0{}), features_none());
-    if (refused_by(?LIT_FRAG_SPV[0], $length_of(LIT_FRAG_SPV), core))         { ret 1; }
-    if (refused_by(?MESH_VERT_SPV[0], $length_of(MESH_VERT_SPV), core))       { ret 2; }
-    if (refused_by(?SKINNED_VERT_SPV[0], $length_of(SKINNED_VERT_SPV), core)) { ret 3; }
-    if (refused_by(?UI_VERT_SPV[0], $length_of(UI_VERT_SPV), core))           { ret 4; }
-    if (refused_by(?UI_FRAG_SPV[0], $length_of(UI_FRAG_SPV), core))           { ret 5; }
+    # what the smallest device is created with allows every module boom ships,
+    # each in its own stage: the storage they hold is only read
+    val core: FeatureSet  = features_enabled(features_with(features_none(), Feature.core_1_0{}), features_none());
+    val vert: ShaderStage = ShaderStage.vertex{};
+    val frag: ShaderStage = ShaderStage.fragment{};
+    if (refused_by(?LIT_FRAG_SPV[0], $length_of(LIT_FRAG_SPV), frag, core))         { ret 1; }
+    if (refused_by(?MESH_VERT_SPV[0], $length_of(MESH_VERT_SPV), vert, core))       { ret 2; }
+    if (refused_by(?SKINNED_VERT_SPV[0], $length_of(SKINNED_VERT_SPV), vert, core)) { ret 3; }
+    if (refused_by(?UI_VERT_SPV[0], $length_of(UI_VERT_SPV), vert, core))           { ret 4; }
+    if (refused_by(?UI_FRAG_SPV[0], $length_of(UI_FRAG_SPV), frag, core))           { ret 5; }
     ret 0;
 }
 
@@ -156,7 +160,8 @@ test spirv__bindings_end_is_highest_per_set {
 test spirv__palette_readonly_storage_buffer_16_byte_stride {
     # a storage buffer selects std430, whose natural stride lets a Mat4 palette
     # upload as a straight copy. NonWritable is what spares the optional
-    # vertexPipelineStoresAndAtomics feature
+    # vertexPipelineStoresAndAtomics feature, which module_unlicensed holds a
+    # vertex stage to
     val id: opt[u32] = spv_variable_at_binding(?SKINNED_VERT_SPV[0],
         $length_of(SKINNED_VERT_SPV), 0, 3);
     if (!sel id.some) { ret 1; }
@@ -189,11 +194,11 @@ test spirv__uniform_blocks_match_cpu_records {
     ret 0;
 }
 
-# whether a module is refused against what a device was created with
+# whether a module is refused in a stage against what a device was created with
 #[testing]
-fun refused_by(m: *u8, len: usize, s: FeatureSet) bool {
-    val u: opt[Unlicensed] = module_unlicensed(m, len, s);
-    ret sel u.some;
+fun refused_by(m: *u8, len: usize, stage: ShaderStage, s: FeatureSet) bool {
+    val r: opt[Refusal] = module_unlicensed(m, len, stage, s);
+    ret sel r.some;
 }
 
 # Whether a module declares exactly the given subset of set_layout_full.

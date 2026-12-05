@@ -24,7 +24,8 @@ use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.feature.FeatureSet;
-use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.Refusal;
+use boom.graphics.feature.ShaderStage;
 use boom.graphics.feature.module_unlicensed;
 use boom.graphics.image.format_features;
 use boom.graphics.limits.DRAW_STORAGE_BUFFERS;
@@ -409,10 +410,11 @@ pub fun vertex_attributes(f: *VertexFormat, out: *vk.VertexInputAttributeDescrip
 # The length must be a multiple of four: SPIR-V is a word stream, and a byte
 # count that is not word-aligned means the file is truncated or is not SPIR-V.
 #
-# EVERY MODULE ENTERS HERE, an app's and boom's own, so this is where its
-# capabilities are held to what the device was created with (module_allowed).
-pub fun shader_module(v: *Vk, spv: *u8, len: usize, out: *vk.ShaderModule) err[Error] {
-    val allowed: err[Error] = module_allowed(spv, len, v.limits.features);
+# EVERY MODULE ENTERS HERE, an app's and boom's own, so this is where what it
+# does is held to what the device was created with (module_allowed). The stage
+# is the one whose entry point the pipeline it is made for runs.
+pub fun shader_module(v: *Vk, spv: *u8, len: usize, stage: ShaderStage, out: *vk.ShaderModule) err[Error] {
+    val allowed: err[Error] = module_allowed(spv, len, stage, v.limits.features);
     if (sel allowed.err) { ret allowed; }
     var ci: vk.ShaderModuleCreateInfo;
     ci.sType    = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -430,21 +432,26 @@ pub fun shader_module(v: *Vk, spv: *u8, len: usize, out: *vk.ShaderModule) err[E
 # Whether a device created with a set of features may take a module.
 #
 # A capability past what those features license is invalid usage a driver may
-# honour anyway, so a module declaring one works on one machine and fails on
-# another. It is refused here, before any driver sees it, naming the capability
-# and the feature that would allow it.
+# honour anyway, and so is storage a vertex or fragment stage may write, so a
+# module doing either works on one machine and fails on another. It is refused
+# here, before any driver sees it, naming what it does and the feature that
+# would allow it.
 # ---
 # spv:     the module's bytes
 # len:     its length in bytes
+# stage:   the stage it is created for
 # enabled: what the device was created with, renderer_limits' features
 # ret:     ok, spirv_words when it is not whole words, not_spirv when it lacks
-#          the SPIR-V header, or capability naming the first unlicensed one
-pub fun module_allowed(spv: *u8, len: usize, enabled: FeatureSet) err[Error] {
+#          the SPIR-V header, capability naming the first unlicensed one, or
+#          usage naming what its stage may not do
+pub fun module_allowed(spv: *u8, len: usize, stage: ShaderStage, enabled: FeatureSet) err[Error] {
     if (len == 0 || (len % 4) != 0) { ret err[Error].err{Error.shader{ShaderError.spirv_words{len}}}; }
     if (!spv_is_module(spv, len))   { ret err[Error].err{Error.shader{ShaderError.not_spirv{}}}; }
-    val refused: opt[Unlicensed] = module_unlicensed(spv, len, enabled);
-    if (sel refused.some) { ret err[Error].err{Error.shader{ShaderError.capability{refused.some}}}; }
-    ret err[Error].ok{};
+    val refused: opt[Refusal] = module_unlicensed(spv, len, stage, enabled);
+    if (sel refused.none) { ret err[Error].ok{}; }
+    val why: Refusal = refused.some;
+    if (sel why.capability) { ret err[Error].err{Error.shader{ShaderError.capability{why.capability}}}; }
+    ret err[Error].err{Error.shader{ShaderError.usage{why.usage}}};
 }
 
 # What a shader binds, as a list of binding kinds.
@@ -761,9 +768,9 @@ pub fun pipeline_init_sets(p: *Pipeline, v: *Vk, pass: vk.RenderPass,
 
     var vmod: vk.ShaderModule;
     var fmod: vk.ShaderModule;
-    val vr:   err[Error] = shader_module(v, vert, vlen, ?vmod);
+    val vr:   err[Error] = shader_module(v, vert, vlen, ShaderStage.vertex{}, ?vmod);
     if (sel vr.err) { ret vr; }
-    val fr: err[Error] = shader_module(v, frag, flen, ?fmod);
+    val fr: err[Error] = shader_module(v, frag, flen, ShaderStage.fragment{}, ?fmod);
     if (sel fr.err) {
         vk.vkDestroyShaderModule(v.device, vmod, nil);
         ret fr;
@@ -1071,6 +1078,7 @@ pub fun pipeline_release(p: *Pipeline, v: *Vk, how: Release) {
 # the shader as silently wrong values rather than as an error.
 
 use boom.graphics.feature.Feature;
+use boom.graphics.feature.Unlicensed;
 use boom.graphics.feature.features_none;
 use boom.graphics.feature.features_with;
 use boom.graphics.feature.module_declaring;
@@ -1079,6 +1087,7 @@ use boom.graphics.limits.limits_from;
 use boom.graphics.limits.reported_none;
 use boom.graphics.require.Requirements;
 use boom.graphics.require.requirements_none;
+use boom.graphics.spirvread.module_storing;
 use boom.graphics.vertex.SEMANTIC_COLOR_0;
 use boom.graphics.vertex.SEMANTIC_POSITION;
 use boom.graphics.vertex.SEMANTIC_TEXCOORD_0;
@@ -1277,17 +1286,23 @@ test module_allowed__words_header_and_capabilities {
     var m:    [64]u8;
     caps[0] = 1;
     caps[1] = 11;
-    val len: usize = module_declaring(?caps[0], 2, ?m);
+    val len:    usize       = module_declaring(?caps[0], 2, ?m);
+    val vertex: ShaderStage = ShaderStage.vertex{};
     # Int64 on a device created without shaderInt64 is refused naming both
-    if (refused_capability(module_allowed(?m[0], len, core)) != 11) { ret 1; }
-    val with: err[Error] = module_allowed(?m[0], len, features_with(core, Feature.shader_int64{}));
+    if (refused_capability(module_allowed(?m[0], len, vertex, core)) != 11) { ret 1; }
+    val with: err[Error] = module_allowed(?m[0], len, vertex, features_with(core, Feature.shader_int64{}));
     if (sel with.err) { ret 2; }
     # bytes that are not a module never reach the capability check
-    val torn: err[Error] = module_allowed(?m[0], len - 2, core);
+    val torn: err[Error] = module_allowed(?m[0], len - 2, vertex, core);
     if (!(sel torn.err && (sel torn.err.shader && sel torn.err.shader.spirv_words))) { ret 3; }
     m[0] = 0;
-    val other: err[Error] = module_allowed(?m[0], len, core);
+    val other: err[Error] = module_allowed(?m[0], len, vertex, core);
     if (!(sel other.err && (sel other.err.shader && sel other.err.shader.not_spirv))) { ret 4; }
+    # storage a vertex stage may write is refused as a usage, not a capability
+    var s:      [128]u8;
+    val slen:   usize      = module_storing(false, false, false, ?s);
+    val stores: err[Error] = module_allowed(?s[0], slen, vertex, core);
+    if (!(sel stores.err && (sel stores.err.shader && sel stores.err.shader.usage))) { ret 5; }
     ret 0;
 }
 

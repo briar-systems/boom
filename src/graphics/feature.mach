@@ -1,10 +1,10 @@
 # Device features: what a device offers, what an app asks for, what the device
-# is created with, and which SPIR-V capabilities that lets a module declare.
+# is created with, and what that licenses a module to do.
 #
 # ONE ENTRY PER FEATURE. feature_spec is the table: each Feature states its
 # Vulkan name, where a device reports it, how it is turned on, the lowest API
-# version it needs, the capabilities it licenses and the line printed when no
-# device offers it. Everything else reads the table: what a device offers
+# version it needs, what it licenses and the line printed when no device offers
+# it. Everything else reads the table: what a device offers
 # (features_offered), what it is created with (features_enabled), the structs
 # and extension names device creation passes (features_enabling), the
 # unmet-requirement message (feature_message) and the check of an app's modules
@@ -32,6 +32,16 @@
 # sits in the same table so a module is checked against one list. Nothing is on
 # because a device happens to offer it.
 #
+# WHAT A FEATURE LICENSES is what a module may do once it is on, and there are
+# two kinds, held side by side in Licenses. A capability is declared: the module
+# names it with OpCapability, and module_unlicensed looks each one up. A Usage
+# is something Vulkan asks a feature for that no capability names, so it is read
+# from the module instead: a vertex or fragment stage holding storage it may
+# write, which vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics
+# allow. Every entry licenses at least one of either, and a feature that
+# licenses only a usage is offered, asked for, enabled and reported unmet as
+# any other is.
+#
 # ADDING A FEATURE is a case in Feature and its arm in feature_spec. A field of
 # a block already here is that and nothing else. A block not yet here is a case
 # in Block and its arm in block_spec as well, and a struct binding in mach-vk if
@@ -46,15 +56,22 @@
 #   property bits (subgroup vote):  a properties Block, the field's offset and
 #                                   the bits as mask
 #
+# ADDING A USAGE is a case in Usage, its arm in usage_name and in makes, which
+# reads a module for it, and the Usage in place of a capability in the licenses
+# of the feature that allows it.
+#
 # Apps name features by case, Feature.shader_int64{}, so a case is never
 # renamed or removed once released, and a new one changes no app's code.
 
 use boom.graphics.spirvread.OP_CAPABILITY;
 use boom.graphics.spirvread.SPV_HEADER_WORDS;
+use boom.graphics.spirvread.module_storing;
 use boom.graphics.spirvread.spv_is_module;
 use boom.graphics.spirvread.spv_len;
 use boom.graphics.spirvread.spv_op;
+use boom.graphics.spirvread.spv_pack;
 use boom.graphics.spirvread.spv_word;
+use boom.graphics.spirvread.spv_writable_storage;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -115,6 +132,10 @@ pub val API_VERSION_1_3: u32 = 0x00403000;
 # shader_float64:                                   shaderFloat64, Float64
 # shader_int16:                                     shaderInt16, Int16
 # shader_resource_min_lod:                          shaderResourceMinLod, MinLod
+# vertex_pipeline_stores_and_atomics:               vertexPipelineStoresAndAtomics, so a vertex stage may
+#                                                   hold storage it may write, Usage.vertex_stores
+# fragment_stores_and_atomics:                      fragmentStoresAndAtomics, so a fragment stage may,
+#                                                   Usage.fragment_stores
 # core_1_1:                                         what Vulkan 1.1 allows every device, DeviceGroup.
 #                                                   Implied, never asked for
 # storage_buffer16_bit_access:                      storageBuffer16BitAccess, StorageBuffer16BitAccess
@@ -179,6 +200,8 @@ pub tag Feature: u8 {
     shader_float64;
     shader_int16;
     shader_resource_min_lod;
+    vertex_pipeline_stores_and_atomics;
+    fragment_stores_and_atomics;
     core_1_1;
     storage_buffer16_bit_access;
     uniform_and_storage_buffer16_bit_access;
@@ -296,16 +319,36 @@ pub rec Capability {
     name: str;
 }
 
+# the pipeline stage a module is created for
+pub tag ShaderStage: u8 {
+    vertex;
+    fragment;
+    compute;
+}
+
+# Something a module does that Vulkan asks a feature for and no SPIR-V
+# capability names, so it is read from the module rather than declared by it.
+# ---
+# vertex_stores:   created for the vertex stage, it holds a storage buffer or
+#                  storage image that is not NonWritable
+# fragment_stores: the same, created for the fragment stage
+pub tag Usage: u8 {
+    vertex_stores;
+    fragment_stores;
+}
+
 # the most capabilities one feature licenses
 pub val MAX_LICENSES: usize = 12;
 
-# the capabilities a feature licenses
+# what a feature licenses a module to do
 # ---
-# n:    how many
-# caps: the first n
+# n:      how many capabilities
+# caps:   the first n, which a module may declare
+# usages: the usages a module may make, bit n the Usage case declared nth
 pub rec Licenses {
-    n:    usize;
-    caps: [12]Capability;
+    n:      usize;
+    caps:   [12]Capability;
+    usages: u32;
 }
 
 # what one feature is
@@ -317,7 +360,7 @@ pub rec Licenses {
 #           the operation's bit for a subgroup property
 # version:  the lowest API version it needs past its block's, zero for none
 # enable:   when an offered one is on
-# licenses: the SPIR-V capabilities a module may declare when it is on
+# licenses: what a module may do when it is on
 # unmet:    the line printed when an app requires it and no device offers it
 pub rec FeatureSpec {
     name:     str;
@@ -463,6 +506,16 @@ pub fun feature_spec(f: Feature) FeatureSpec {
         ret boolean("shaderResourceMinLod", Block.features_1_0{},
             $offset_of(vk.PhysicalDeviceFeatures, shaderResourceMinLod), licenses(cap(42, "MinLod")),
             "no eligible Vulkan device offers shaderResourceMinLod, which this app requires");
+    }
+    or (sel f.vertex_pipeline_stores_and_atomics) {
+        ret boolean("vertexPipelineStoresAndAtomics", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, vertexPipelineStoresAndAtomics), licenses(Usage.vertex_stores{}),
+            "no eligible Vulkan device offers vertexPipelineStoresAndAtomics, which this app requires");
+    }
+    or (sel f.fragment_stores_and_atomics) {
+        ret boolean("fragmentStoresAndAtomics", Block.features_1_0{},
+            $offset_of(vk.PhysicalDeviceFeatures, fragmentStoresAndAtomics), licenses(Usage.fragment_stores{}),
+            "no eligible Vulkan device offers fragmentStoresAndAtomics, which this app requires");
     }
     or (sel f.core_1_1) {
         ret granted("Vulkan 1.1", API_VERSION_1_1, licenses(cap(4437, "DeviceGroup")),
@@ -619,14 +672,25 @@ fun cap(id: u32, name: str) Capability {
     ret Capability{id: id, name: name};
 }
 
-# the capabilities given, at most MAX_LICENSES of them
+# the capabilities and usages given, at most MAX_LICENSES capabilities
 fun licenses(va: ...) Licenses {
     var l: Licenses;
     $each c in va {
-        l.caps[l.n] = c;
-        l.n         = l.n + 1;
+        $if ($type_of(c) == Usage) { l.usages = l.usages | usage_bit(c); }
+        $or {
+            l.caps[l.n] = c;
+            l.n         = l.n + 1;
+        }
     }
     ret l;
+}
+
+fun usage_bit(u: Usage) u32 {
+    $each c in $cases(Usage) {
+        $if (c.code >= 32) { $error("Licenses holds 32 usages"); }
+        if (sel u.[c])     { ret 1::u32 << c.code::u32; }
+    }
+    ret 0;
 }
 
 # Vulkan's name for a feature
@@ -915,7 +979,27 @@ pub rec Unlicensed {
     feature:    opt[Feature];
 }
 
-# The first capability a module declares that no feature in a set licenses.
+# A usage a module makes that the device was not created to allow.
+# ---
+# usage:   what the module does, and in which stage; usage_name says it
+# feature: the first feature in the table that would allow it, which an app
+#          asks for in Requirements
+pub rec UnlicensedUsage {
+    usage:   Usage;
+    feature: opt[Feature];
+}
+
+# why a module is refused
+# ---
+# capability: it declares a capability no feature the device has licenses
+# usage:      it makes a usage no feature the device has licenses
+pub tag Refusal: u8 {
+    capability: Unlicensed;
+    usage:      UnlicensedUsage;
+}
+
+# The first thing a module does that no feature in a set licenses: a capability
+# it declares, or else a usage it makes in the stage it is created for.
 #
 # What keeps an app's module from reaching a driver on a device that never
 # enabled what it needs: a driver may honour one anyway, so it works on one
@@ -924,9 +1008,19 @@ pub rec Unlicensed {
 # ---
 # m:       the module's bytes, a SPIR-V module (spv_is_module)
 # len:     its length in bytes
+# stage:   the stage it is created for, whose entry point a pipeline runs
 # enabled: what the device was created with
-# ret:     the capability refused, or none when every one is licensed
-pub fun module_unlicensed(m: *u8, len: usize, enabled: FeatureSet) opt[Unlicensed] {
+# ret:     why it is refused, or none when everything it does is licensed
+pub fun module_unlicensed(m: *u8, len: usize, stage: ShaderStage, enabled: FeatureSet) opt[Refusal] {
+    val c: opt[Unlicensed] = unlicensed_capability(m, len, enabled);
+    if (sel c.some) { ret opt[Refusal].some{Refusal.capability{c.some}}; }
+    val u: opt[UnlicensedUsage] = unlicensed_usage(m, len, stage, enabled);
+    if (sel u.some) { ret opt[Refusal].some{Refusal.usage{u.some}}; }
+    ret opt[Refusal].none{};
+}
+
+# the first capability a module declares that no feature in a set licenses
+fun unlicensed_capability(m: *u8, len: usize, enabled: FeatureSet) opt[Unlicensed] {
     if (!spv_is_module(m, len)) { ret opt[Unlicensed].none{}; }
     val words: usize = len / 4;
     var at:    usize = SPV_HEADER_WORDS;
@@ -942,6 +1036,52 @@ pub fun module_unlicensed(m: *u8, len: usize, enabled: FeatureSet) opt[Unlicense
         at = at + n;
     }
     ret opt[Unlicensed].none{};
+}
+
+# the first usage a module makes in its stage that no feature in a set licenses
+fun unlicensed_usage(m: *u8, len: usize, stage: ShaderStage, enabled: FeatureSet) opt[UnlicensedUsage] {
+    $each k in $cases(Usage) {
+        val u: Usage = Usage.[k]{};
+        if (makes(m, len, stage, u) && !usage_licensed(u, enabled)) {
+            ret opt[UnlicensedUsage].some{UnlicensedUsage{usage: u, feature: usage_licensing(u)}};
+        }
+    }
+    ret opt[UnlicensedUsage].none{};
+}
+
+# Whether a module created for a stage makes a usage.
+#
+# The whole module is taken as the stage's, as its bindings are: Vulkan asks
+# the stores features of the variables a stage's entry point reaches, and
+# nothing here follows one, so a variable only another stage of the same module
+# reaches counts too.
+fun makes(m: *u8, len: usize, stage: ShaderStage, u: Usage) bool {
+    if (sel u.vertex_stores)   { ret sel stage.vertex && spv_writable_storage(m, len); }
+    or (sel u.fragment_stores) { ret sel stage.fragment && spv_writable_storage(m, len); }
+}
+
+# what a usage is, as a line refusing a module says it
+pub fun usage_name(u: Usage) str {
+    if (sel u.vertex_stores)   { ret "writable storage in a vertex stage"; }
+    or (sel u.fragment_stores) { ret "writable storage in a fragment stage"; }
+}
+
+# whether some feature in a set licenses a usage
+fun usage_licensed(u: Usage, s: FeatureSet) bool {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if (features_has(s, f) && (feature_spec(f).licenses.usages & usage_bit(u)) != 0) { ret true; }
+    }
+    ret false;
+}
+
+# the first feature that licenses a usage
+fun usage_licensing(u: Usage) opt[Feature] {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if ((feature_spec(f).licenses.usages & usage_bit(u)) != 0) { ret opt[Feature].some{f}; }
+    }
+    ret opt[Feature].none{};
 }
 
 # whether some feature in a set licenses a capability
@@ -1000,23 +1140,24 @@ pub fun module_declaring(caps: *u32, n: usize, out: *[64]u8) usize {
         words[5 + i * 2 + 1] = caps[i];
         i                    = i + 1;
     }
-    val count: usize = 5 + n * 2;
-    var w:     usize = 0;
-    for (w < count) {
-        out[0][w * 4]     = (words[w] & 0xff)::u8;
-        out[0][w * 4 + 1] = ((words[w] >> 8) & 0xff)::u8;
-        out[0][w * 4 + 2] = ((words[w] >> 16) & 0xff)::u8;
-        out[0][w * 4 + 3] = ((words[w] >> 24) & 0xff)::u8;
-        w                 = w + 1;
-    }
-    ret count * 4;
+    ret spv_pack(?words[0], 5 + n * 2, ?out[0][0]);
 }
 
-# whether a module is refused against a set
+# whether a module created for the compute stage is refused against a set
 #[testing]
 fun refused(m: *u8, len: usize, s: FeatureSet) bool {
-    val u: opt[Unlicensed] = module_unlicensed(m, len, s);
-    ret sel u.some;
+    val r: opt[Refusal] = module_unlicensed(m, len, ShaderStage.compute{}, s);
+    ret sel r.some;
+}
+
+# whether a module is refused for a usage, naming the feature that allows it
+#[testing]
+fun refused_for(r: opt[Refusal], u: Usage, f: Feature) bool {
+    if (sel r.none) { ret false; }
+    val why: Refusal = r.some;
+    if (!(sel why.usage)) { ret false; }
+    val by: opt[Feature] = why.usage.feature;
+    ret usage_bit(why.usage.usage) == usage_bit(u) && (sel by.some && feature_bit(by.some) == feature_bit(f));
 }
 
 test feature_spec__every_entry_fits_its_block {
@@ -1031,8 +1172,15 @@ test feature_spec__every_entry_fits_its_block {
         val f: FeatureSpec = feature_spec(Feature.[c]{});
         val b: BlockSpec   = block_spec(f.block);
         if (!(sel b.kind.none) && (f.offset + 4 > b.size || f.mask == 0)) { ret 3; }
-        if (f.licenses.n == 0 || f.licenses.n > MAX_LICENSES)             { ret 4; }
+        if (f.licenses.n > MAX_LICENSES)                                  { ret 4; }
         if (f.name == nil || f.unmet == nil)                              { ret 5; }
+        # a capability or a usage: an entry that licenses neither is on for nothing
+        if (f.licenses.n == 0 && f.licenses.usages == 0) { ret 6; }
+    }
+    # a usage no entry licenses refuses every module that makes it
+    $each c in $cases(Usage) {
+        val by: opt[Feature] = usage_licensing(Usage.[c]{});
+        if (sel by.none || usage_name(Usage.[c]{}) == nil) { ret 7; }
     }
     ret 0;
 }
@@ -1156,7 +1304,7 @@ test module_unlicensed__each_capability_against_the_device {
     # Int64 is refused until the device has shaderInt64, and names it
     caps[1] = 11;
     len     = module_declaring(?caps[0], 2, ?m);
-    val int64: opt[Unlicensed] = module_unlicensed(?m[0], len, core);
+    val int64: opt[Unlicensed] = unlicensed_capability(?m[0], len, core);
     if (sel int64.none)              { ret 2; }
     if (int64.some.capability != 11) { ret 2; }
     val named: opt[Feature] = int64.some.feature;
@@ -1169,17 +1317,42 @@ test module_unlicensed__each_capability_against_the_device {
     # a capability no feature licenses is refused with none to ask for
     caps[2] = 2;
     len     = module_declaring(?caps[0], 3, ?m);
-    val geometry: opt[Unlicensed] = module_unlicensed(?m[0], len, with);
+    val geometry: opt[Unlicensed] = unlicensed_capability(?m[0], len, with);
     if (sel geometry.none)             { ret 7; }
     if (geometry.some.capability != 2) { ret 7; }
     val nobody: opt[Feature] = geometry.some.feature;
     if (!(sel nobody.none)) { ret 8; }
     caps[2] = 62;
     len     = module_declaring(?caps[0], 3, ?m);
-    val vote: opt[Unlicensed] = module_unlicensed(?m[0], len, with);
+    val vote: opt[Unlicensed] = unlicensed_capability(?m[0], len, with);
     if (sel vote.none) { ret 9; }
     val by: opt[Feature] = vote.some.feature;
     if (!(sel by.some && sel by.some.subgroup_vote))                       { ret 10; }
     if (refused(?m[0], len, features_with(with, Feature.subgroup_vote{}))) { ret 11; }
+    ret 0;
+}
+
+test module_unlicensed__writable_storage_by_stage {
+    var m:    [128]u8;
+    val core: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    val vert: FeatureSet = features_with(core, Feature.vertex_pipeline_stores_and_atomics{});
+    val frag: FeatureSet = features_with(core, Feature.fragment_stores_and_atomics{});
+    var len:  usize      = module_storing(false, false, false, ?m);
+    # each stage is refused until the device has its own feature, and names it
+    if (!refused_for(module_unlicensed(?m[0], len, ShaderStage.vertex{}, frag), Usage.vertex_stores{},
+        Feature.vertex_pipeline_stores_and_atomics{})) { ret 1; }
+    val v: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, vert);
+    if (sel v.some) { ret 2; }
+    if (!refused_for(module_unlicensed(?m[0], len, ShaderStage.fragment{}, vert), Usage.fragment_stores{},
+        Feature.fragment_stores_and_atomics{})) { ret 3; }
+    val f: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.fragment{}, frag);
+    if (sel f.some) { ret 4; }
+    # a compute stage writes storage with neither
+    if (refused(?m[0], len, core)) { ret 5; }
+    # and storage a module only reads needs neither in any stage
+    len = module_storing(false, true, false, ?m);
+    val rv: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, core);
+    val rf: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.fragment{}, core);
+    if (sel rv.some || sel rf.some) { ret 6; }
     ret 0;
 }

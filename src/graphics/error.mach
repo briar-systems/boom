@@ -15,6 +15,7 @@ use boom.graphics.error.content.texture_error_message;
 use boom.graphics.error.mesh.mesh_error_message;
 use boom.graphics.error.mesh.model_error_message;
 use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.UnlicensedUsage;
 use boom.graphics.live.Live;
 use boom.graphics.require.Requirement;
 use boom.graphics.require.requirement_message;
@@ -220,6 +221,10 @@ pub tag ImageError: u8 {
 # capability:      a module declares a SPIR-V capability no feature the device
 #                  was created with licenses; carries the capability and the
 #                  Feature an app asks for in Requirements to allow it
+# usage:           a module does, in the stage it is made for, what no feature
+#                  the device was created with licenses, such as holding
+#                  storage a vertex or fragment stage may write; carries the
+#                  usage and the Feature an app asks for to allow it
 pub tag ShaderError: u8 {
     missing_stage;
     spirv_words: usize;
@@ -228,6 +233,7 @@ pub tag ShaderError: u8 {
     storage_binding: u32;
     not_spirv;
     capability: Unlicensed;
+    usage:      UnlicensedUsage;
 }
 
 # why a pipeline or its layout was refused
@@ -500,6 +506,9 @@ fun shader_message(e: ShaderError) str {
     if (sel e.not_spirv) { ret "a shader module is not SPIR-V"; }
     if (sel e.capability) {
         ret "a shader module declares a capability the device was not created with a feature for (see Unlicensed)";
+    }
+    if (sel e.usage) {
+        ret "a shader stage does what the device was not created with a feature for (see UnlicensedUsage)";
     }
     ret "the shader has built as many pipelines as it may hold";
 }
