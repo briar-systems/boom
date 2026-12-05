@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-05
+
 ### Added
 - `Requirements.surface` picks the surface format. `Surface.encoded`, the default, is an eight-bit sRGB format that encodes on write. `Surface.ten_bit` asks for ten bits a channel where the surface offers them in an sRGB colour space and falls back to the encoding format where not. That format does not encode, so an app asking for it writes sRGB-encoded values from its last stage, and `renderer_is_srgb` says which surface it got (#368).
 - A `Feature` for every Vulkan 1.0, 1.1 and 1.2 core feature that licenses a SPIR-V capability a vertex, fragment or compute stage may declare, so an app whose shaders need `Float64`, `Int16`, `ImageCubeArray`, `StorageImageWriteWithoutFormat`, 16-bit or 8-bit storage, the Vulkan memory model or non-uniform descriptor indexing asks for the feature instead of having its modules refused. The 1.1 features are read from `VkPhysicalDeviceVulkan11Features`, so they are offered on a 1.2 device and up (#370).
