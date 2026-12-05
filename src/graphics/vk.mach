@@ -454,6 +454,7 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
         c.api_version           = versions[i];
         c.buffer_device_address = reported[i].buffer_device_address;
         c.timestamp_valid_bits  = reported[i].timestamp_bits;
+        c.shader_int64          = reported[i].shader_int64;
         cands[i]                = c;
         i                       = i + 1;
     }
@@ -476,7 +477,7 @@ fun pick_physical(v: *Vk, require: *Requirements) err[Error] {
     var more: Reported = reported[k];
     v.physical    = devices[k];
     v.api_version = versions[k];
-    v.limits      = limits_from(?props[k].limits, ?more);
+    v.limits      = limits_from(?props[k].limits, ?more, require);
     v.info        = describe(devices[k], ?props[k], versions[k]);
     v.memory_heap = more.local_heap.index;
 
@@ -580,7 +581,8 @@ fun describe(d: vk.PhysicalDevice, props: *vk.PhysicalDeviceProperties, version:
 # where the version it would be used at has them.
 #
 # Its device-local heap comes from the 1.0 memory properties, so every device
-# reports one.
+# reports one, and shaderInt64 from the 1.0 features, so every device says
+# whether it offers it.
 #
 # maxMemoryAllocationSize is maintenance3's, core in 1.1. bufferDeviceAddress is
 # only asked for at 1.2, where it is core: boom enables it as a 1.2 feature, not
@@ -590,7 +592,10 @@ fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceTyp
     var mem: vk.PhysicalDeviceMemoryProperties;
     vk.vkGetPhysicalDeviceMemoryProperties(d, ?mem);
     var more: Reported = Reported{timestamp_bits: timestamp_bits, max_memory_allocation_size: 0,
-        local_heap: local_heap_from(?mem, t), buffer_device_address: false};
+        local_heap: local_heap_from(?mem, t), buffer_device_address: false, shader_int64: false};
+    var features: vk.PhysicalDeviceFeatures;
+    vk.vkGetPhysicalDeviceFeatures(d, ?features);
+    more.shader_int64 = features.shaderInt64 != 0;
     if (version < API_VERSION_1_1) { ret more; }
 
     var m3: vk.PhysicalDeviceMaintenance3Properties;
@@ -746,12 +751,18 @@ fun create_device(v: *Vk) err[Error] {
     # A feature that is genuinely needed goes here, requested by name and
     # checked for support first. Handing back the supported set is legal and
     # wrong: it hides what the engine depends on, so the first device missing
-    # something fails far from the reason.
+    # something fails far from the reason. A feature an app's shaders need is
+    # one it names in Requirements, which keeps any device lacking it from
+    # being picked, and it is enabled here only then: v.limits says which were.
     #
-    # bufferDeviceAddress is the one boom asks for, and only where the device
-    # offers it: a game's shaders reach storage buffers through their addresses
-    # with it, and renderer_limits says whether they can. boom's own modules
-    # hold no address, so a device without it runs everything boom ships.
+    # bufferDeviceAddress is the one boom asks for unasked, and only where the
+    # device offers it: a game's shaders reach storage buffers through their
+    # addresses with it, and renderer_limits says whether they can. boom's own
+    # modules hold no address, so a device without it runs everything boom
+    # ships.
+    #
+    # shaderInt64 is enabled only when the app required it, for its own modules
+    # that declare Int64. boom's never do.
     var bda: vk.PhysicalDeviceBufferDeviceAddressFeatures;
     bda.sType                            = vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
     bda.pNext                            = nil;
@@ -771,6 +782,13 @@ fun create_device(v: *Vk) err[Error] {
     dci.enabledExtensionCount   = enabled_count;
     dci.ppEnabledExtensionNames = ?enabled[0];
     dci.pEnabledFeatures        = nil;
+    # the 1.0 features, all off but what was required. pEnabledFeatures rather
+    # than a chained VkPhysicalDeviceFeatures2, which a 1.0 device lacks
+    var features: vk.PhysicalDeviceFeatures;
+    if (v.limits.shader_int64) {
+        features.shaderInt64 = 1;
+        dci.pEnabledFeatures = ?features;
+    }
 
     val built: i32 = vk.vkCreateDevice(v.physical, ?dci, nil, ?v.device);
     if (built != vk.SUCCESS) {
