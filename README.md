@@ -628,15 +628,13 @@ anything else its own source imports directly, under the project id:
 ```toml
 [dep.boom]
 git = "https://github.com/briar-systems/boom"
-ref = "branch/dev"
+version = "^0.55.0"
 ```
 
-`mach dep add . boom --git https://github.com/briar-systems/boom --ref branch/dev`
-writes that stanza (`--range ^0.50` declares boom by range instead, once a
-release built on mach 7 exists) and realizes boom's whole closure one level deep
-under the consumer's `dep/`. boom follows the `dev` branch of each library it
-depends on until those libraries release on mach 7, pinned by its gitlinks. A
-root's `ref` or `path` declaration overrides every requirer beneath it, so a
+`mach dep add . boom --git https://github.com/briar-systems/boom` writes that
+stanza and realizes boom's whole closure one level deep under the consumer's
+`dep/`. boom declares each library it depends on by release version, pinned by
+its gitlinks. A root's `ref` or `path` declaration overrides every requirer beneath it, so a
 root that also declares `std` (every `mach init` root does) decides the std the
 whole closure builds against, and a root pinning a `std` older than the one boom
 needs is how a build fails inside `dep/boom` (#184).
@@ -654,8 +652,7 @@ mach test .
 mach test . -a tests
 ```
 
-boom requires mach 7 and builds against std's `dev` branch until std 10 is
-released. mach tests one artifact's
+boom requires mach 7 and builds against std 10. mach tests one artifact's
 closure, so the text fixture, which the library does not reach,
 runs under the test-only `tests` artifact. `test/selections/verify.sh` fails
 when a test declared under `src` is collected by neither run on any target.
