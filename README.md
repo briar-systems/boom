@@ -530,66 +530,78 @@ pulled draw covered.
 
 [blit](https://github.com/briar-systems/blit) builds an immediate-mode UI as a
 draw list and depends on nothing of boom's. `boom.graphics.blitui` is the boom
-half. `BlitGlyphs` is a blit glyph source over a `Typeface`, so blit's text is
+half, and a game reaches blit itself through its modules, `blit.core` and
+`blit.widgets`.
+
+`BlitGlyphs` is a blit glyph source over a `Typeface`, so blit's text is
 TrueType through mach-font. It does not shape, and it is rasterised at the
-face's size times blit's scale, a text style's size times the interface scale,
-so a heading style and text at 200% are drawn at their size, not stretched.
-`BlitRenderer` draws a blit context's finished frame in any `Pass`. It mirrors
+pixel size blit asks for, a font's size times the interface scale, so a
+heading and text at 200% are drawn at their size, not stretched. Hand it to
+`blit.core.text.set_face` to replace blit's bitmap face, or `add_face` to sit
+beside it.
+
+`BlitRenderer` draws a blit ui's finished frame in any `Pass`. It mirrors
 blit's atlas pages into boom textures, uploading only the rows blit wrote. It
 copies blit's indexed list into the frame once with `pass_list` and draws each
-run as a span of its indices with `pass_draw_list`, cut to the run's scissor
-with `pass_set_clip` and blended premultiplied, allocating nothing per frame.
-blit's screen pixels are the framebuffer's, as boom's overlay pass and cursor
-are, so the scissor lands where the run's vertices do on a HiDPI window too. A
-blit `Image` names a boom texture by `blit_texture(?tex)`, and a render
-target's picture by `blit_texture(gfx.render_target_texture(?target))`. The
-texture must stay put and alive until the pass that draws it ends. A consumer
-span (`blit.context.custom`) calls the handler set by `blit_renderer_on_span`
-with the pass, cut to the span's clip, so the game draws there with boom's own
-pass calls in blit's paint order. The pass's 2D shader, material, user block,
-region and clip are put back after it.
+command as a span of its indices with `pass_draw_list`, cut to the command's
+clip with `pass_set_clip` and blended premultiplied, allocating nothing per
+frame. blit's device pixels are the framebuffer's, as boom's overlay pass and
+cursor are, so the clip lands where the command's vertices do on a HiDPI
+window too. A blit image names a boom texture and its filter by
+`blit_texture(?tex, filter)`, and a render target's picture by
+`blit_texture(gfx.render_target_texture(?target), filter)`. The texture must
+stay put and alive until the pass that draws it ends. To draw its own content
+inside blit's paint order, a game renders it to a target and shows that as an
+image, in a `blit.widgets` canvas when it wants the rect's input.
 
 `BlitInput` is blit's host. It fills blit's frame input from the context: the
-clock, the pointer and its presence, every button, both wheels in pixels, typed
-text, key presses and releases with blit's key codes, the held modifiers, and
-the IME's composition in progress as blit's `compose`. After the frame,
-`blit_input_serve` moves copied text to the clipboard, answers a paste in the
-next frame, shows the pointer shape blit asks for, places the IME's candidate
-window at blit's `ime_rect` and keeps the window in a text input context only
-while a field takes text, and hands blit's `next_frame` to `context_wake`, so
-an idle interface sleeps until input. `blit_input_frame` drains `ctx.events`.
-An app that reads the queue itself frames the input with `blit_input_begin`
-and `blit_input_event` instead. On X11 boom asks for on-the-spot input, so the
+clock, the pointer and its presence, the held buttons and every press and
+release since the last frame, the wheel in lines, typed text as utf-8, key
+presses and repeats with blit's key codes, the held modifiers, and the IME's
+composition in progress as blit's `preedit`. After the frame,
+`blit_input_serve` takes blit's `Output`: it moves copied text to the
+clipboard, answers a paste in the next frame, shows the pointer shape blit
+asks for, keeps the window in a text input context only while blit's `ime` is
+on with the candidate window at its caret, and hands blit's `redraw` and
+`wake` to `context_wake`, so an idle interface sleeps until input.
+`blit_input_frame` drains `ctx.events`. An app that reads the queue itself
+frames the input with `blit_input_begin`, `blit_input_event` for each event
+and `blit_input_end`. On X11 boom asks for on-the-spot input, so the
 composition reaches the field, and the input method places its candidate
 window on its own.
 
 ```mach
+use blit.core;
+use w: blit.widgets;
+
 # once, against a typeface and the renderer's device
-var glyphs: gfx.BlitGlyphs = gfx.blit_glyphs(?a, ?typeface, 16.0,
+var glyphs: gfx.BlitGlyphs = gfx.blit_glyphs(?a, ?typeface,
     gfx.FontSizeMode.line_height{}, gfx.FontRaster.smooth{}).ok;
-blit.context.set_glyph_source(?ui, gfx.blit_glyphs_source(?glyphs));
+core.init(?ui, ?a);
+core.text.set_face(?ui.text, gfx.blit_glyphs_source(?glyphs));
 var ui_renderer: gfx.BlitRenderer = gfx.blit_renderer(d, ?ui).ok;
 var bi: gfx.BlitInput = gfx.blit_input(?a, ctx);
 
 # each frame: build the UI, serve the host, upload glyphs, draw it in a pass
-blit.context.begin(?ui, gfx.blit_input_frame(?bi, ctx), w, h);
-blit.widget.image(?ui, blit.draw.whole(gfx.blit_texture(?tex), blit.draw.FILTER_LINEAR), 64.0, 64.0);
-blit.context.end(?ui);
-gfx.blit_input_serve(?bi, ?ui, ctx);
+core.begin(?ui, gfx.blit_input_frame(?bi, ctx), w, h);
+w.image(?ui, "logo", gfx.blit_texture(?tex, gfx.TextureFilter.linear{}),
+    core.layout.px(64.0), core.layout.px(64.0));
+val out: core.Output = core.end(?ui);
+gfx.blit_input_serve(?bi, out, ctx);
 gfx.blit_upload(?ui_renderer);
 # ...renderer_begin_frame, scene passes, then an overlay pass:
 gfx.blit_draw(?ui_renderer, ?overlay);
 ```
 
-Leave blit's `set_srgb` off. The UI program decodes a draw list's authored
-colours itself, dividing out the premultiplied alpha first. Teardown runs from the renderer outward: `blit_renderer_delete`, then
-`blit_input_delete` and blit's `context.free`, `blit_glyphs_delete`, and the typeface. `renderer_dnit`
-refuses while a `BlitRenderer` lives, and the typeface refuses while a
-`BlitGlyphs` reads it. `demo/blit` hosts blit's own gallery, every section of
-it, with a window of boom's over it holding both kinds of image and a consumer
-span. Idle, it draws no frames. Its `--check`
-mode reads back text at 100% and at 200%, a span boom filled and a quad cut to
-its scissor.
+The UI program decodes a draw list's authored colours itself, dividing out
+the premultiplied alpha first. Teardown runs from the renderer outward:
+`blit_renderer_delete`, then `blit_input_delete` and blit's `core.free`,
+`blit_glyphs_delete`, and the typeface. `renderer_dnit` refuses while a
+`BlitRenderer` lives, and the typeface refuses while a `BlitGlyphs` reads it.
+`demo/blit` hosts blit's own gallery, with a window of boom's over it holding
+a render target, a texture and a canvas that pans a texture drawn into it.
+Idle, it draws no frames. Its `--check` mode reads back text at 100% and at
+200%, images sampled nearest and linear, and a quad cut to its scissor.
 
 `demo/swarm` is a 3D stress test meant to be pushed past what the engine
 handles: up to four million lit, spinning solids streaming around wandering
