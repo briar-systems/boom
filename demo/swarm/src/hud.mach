@@ -1,4 +1,4 @@
-# The stats panel, a blit window over the swarm.
+# The stats panel, a blit panel over the swarm.
 #
 # The top half reads out what the frame cost and where: the frame rate and
 # frame time with a chart of the last few seconds, how much geometry the swarm
@@ -8,10 +8,9 @@
 # Every line is formatted into its own buffer for the frame, so no line's text
 # is overwritten while blit may still hold it.
 
-use blit.chart;
-use bctx: blit.context;
-use blay: blit.layout;
-use bw:   blit.widget;
+use blit.core;
+use w: blit.widgets;
+use blit.widgets.plot;
 use std.types.bool.bool;
 use std.types.bool.true;
 use std.types.size.usize;
@@ -52,7 +51,7 @@ pub val PRESENT_NAMES: [3]str = [3]str{"vsync", "mailbox", "immediate"};
 # glow:    how brightly hot bodies glow
 # fog:     fog density
 # orbit:   the camera's turn, in radians a second
-# ramp:    whether the ramp drives the count, 0 or 1
+# ramp:    whether the ramp drives the count
 # present: the present mode asked for, an index into PRESENT_NAMES
 # shock:   whether shock was pressed, until acted on
 # reset:   whether reset was asked for, until acted on
@@ -66,7 +65,7 @@ pub rec Controls {
     glow:    f32;
     fog:     f32;
     orbit:   f32;
-    ramp:    u8;
+    ramp:    bool;
     present: usize;
     shock:   bool;
     reset:   bool;
@@ -188,12 +187,8 @@ fun put_fixed(l: *Line, v: f32, places: usize) {
     }
 }
 
-fun text(ui: *bctx.Context, l: *Line) {
-    bw.text(ui, (?l.buf[0])::str);
-}
-
-fun reading(l: *Line) str {
-    ret (?l.buf[0])::str;
+fun text(u: *core.Ui, l: *Line) {
+    w.label(u, (?l.buf[0])::str);
 }
 
 # 2 to the power of e, linear between whole powers so the slider reads evenly
@@ -211,7 +206,16 @@ pub fun log2(n: usize) f32 {
     ret i::f32 + (n - base)::f32 / base::f32;
 }
 
-fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *Ramp) {
+# the sampled frame times as a plot series, oldest first
+fun history(st: *stats.Stats) plot.Series {
+    ret plot.Series{self: st::ptr, n: stats.HISTORY, at: history_at};
+}
+
+fun history_at(self: ptr, i: usize) core.Vec2 {
+    ret core.Vec2{x: i::f32, y: stats.stats_sample(self::*stats.Stats, i)};
+}
+
+fun readouts(h: *Hud, u: *core.Ui, st: *stats.Stats, r: *Readout, ramp: *Ramp) {
     var l: *Line = line(h);
     put_fixed(l, st.fps, 0);
     put(l, " fps   ");
@@ -219,21 +223,18 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
     put(l, " ms avg   ");
     put_fixed(l, st.worst, 2);
     put(l, " ms worst");
-    text(ui, l);
+    text(u, l);
 
-    val cw:     f32          = bctx.px(ui, 340.0);
-    val ch:     f32          = bctx.px(ui, 80.0);
-    val at:     bctx.Area    = bw.place(ui, blay.fixed(cw), blay.fixed(ch), cw, ch);
-    var series: chart.Series = chart.series(chart.f32s(?st.frame[0]), stats.HISTORY);
-    series.fill = 1;
-    chart.line(ui, "frame ms", at.x0, at.y0, at.x1 - at.x0, at.y1 - at.y0, ?series, 1, chart.options());
+    var chart: plot.Plot = plot.begin(u, "frame ms", core.layout.px(80.0), plot.Axes{});
+    plot.area(u, ?chart, history(st));
+    plot.end(u, ?chart);
 
     l = line(h);
     put(l, "entities ");
     put_count(l, r.count);
     put(l, "   triangles ");
     put_count(l, r.count * r.triangles);
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, "draws ");
@@ -244,13 +245,13 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
     put_count(l, r.culled);
     put(l, "   held back ");
     put_count(l, r.held);
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, "uploaded ");
     put_fixed(l, r.uploaded::f32 / 1048576.0, 1);
     put(l, " MiB a frame");
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, "cpu ms ");
@@ -262,7 +263,7 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
         put_fixed(l, st.cpu[k], 2);
         k = k + 1;
     }
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, "gpu ms ");
@@ -278,7 +279,7 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
             k = k + 1;
         }
     }
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, r.device);
@@ -286,7 +287,7 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
     put(l, r.kind);
     put(l, "), present ");
     put(l, r.present);
-    text(ui, l);
+    text(u, l);
 
     l = line(h);
     put(l, "ramp best ");
@@ -300,72 +301,62 @@ fun readouts(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *R
     put(l, " (budget ");
     put_fixed(l, ramp.budget, 2);
     put(l, " ms)");
-    text(ui, l);
+    text(u, l);
 }
 
-fun controls(h: *Hud, ui: *bctx.Context, c: *Controls, r: *Readout) {
+fun controls(h: *Hud, u: *core.Ui, c: *Controls, r: *Readout) {
     var paths: [3]str = PATH_NAMES;
-    bw.segmented(ui, ?paths[0], PATHS, ?c.path);
+    w.segmented(u, ?paths[0], PATHS, ?c.path);
 
+    # the slider moves the count's log, so the count itself reads above it
     var e: f32   = log2(c.want);
     var l: *Line = line(h);
+    put(l, "entities ");
     put_count(l, c.want);
-    if (bw.slider(ui, "entities", reading(l), ?e, LOG_LO, LOG_HI)) {
+    text(u, l);
+    if (w.slider(u, "log2 entities", ?e, w.Range{lo: LOG_LO, hi: LOG_HI, places: 2}).changed) {
         c.want  = exp2(e);
         c.moved = true;
     }
 
-    bw.text(ui, "triangles a body");
-    bw.segmented(ui, ?r.shapes[0], SHAPES, ?c.shape);
+    w.label(u, "triangles a body");
+    w.segmented(u, ?r.shapes[0], SHAPES, ?c.shape);
 
-    l = line(h);
-    put_fixed(l, c.size, 2);
-    bw.slider(ui, "size", reading(l), ?c.size, SIZE_LO, SIZE_HI);
+    w.slider(u, "size", ?c.size, w.Range{lo: SIZE_LO, hi: SIZE_HI, places: 2});
 
     var n: f32 = c.lights::f32;
-    l = line(h);
-    put_count(l, c.lights);
-    if (bw.slider(ui, "lights", reading(l), ?n, 0.0, MAX_LIGHTS::f32)) { c.lights = (n + 0.5)::usize; }
+    if (w.slider(u, "lights", ?n, w.Range{lo: 0.0, hi: MAX_LIGHTS::f32, step: 1.0}).changed) {
+        c.lights = (n + 0.5)::usize;
+    }
 
-    l = line(h);
-    put_fixed(l, c.glow, 2);
-    bw.slider(ui, "glow", reading(l), ?c.glow, 0.0, 1.0);
+    w.slider(u, "glow", ?c.glow, w.Range{lo: 0.0, hi: 1.0, places: 2});
+    w.slider(u, "fog", ?c.fog, w.Range{lo: 0.0, hi: FOG_HI, places: 3});
+    w.slider(u, "orbit", ?c.orbit, w.Range{lo: -ORBIT_HI, hi: ORBIT_HI, places: 2});
 
-    l = line(h);
-    put_fixed(l, c.fog, 3);
-    bw.slider(ui, "fog", reading(l), ?c.fog, 0.0, FOG_HI);
-
-    l = line(h);
-    put_fixed(l, c.orbit, 2);
-    bw.slider(ui, "orbit", reading(l), ?c.orbit, -ORBIT_HI, ORBIT_HI);
-
-    bw.toggle(ui, "ramp to the budget", ?c.ramp);
+    w.toggle(u, "ramp to the budget", ?c.ramp);
     var names: [3]str = PRESENT_NAMES;
-    bw.segmented(ui, ?names[0], 3, ?c.present);
-    var acts: [2]str = [2]str{"shock", "reset"};
-    val hit:  usize  = bw.buttons(ui, ?acts[0], 2);
-    if (hit == 0) { c.shock = true; }
-    if (hit == 1) { c.reset = true; }
-    bw.text(ui, "up/down double or halve, space ramps, s shocks, r resets");
-    bw.text(ui, "drag to turn, wheel to zoom, tab hides, esc quits");
+    w.segmented(u, ?names[0], 3, ?c.present);
+    core.layout.row(u);
+    if (w.button(u, "shock").clicked) { c.shock = true; }
+    if (w.button(u, "reset").clicked) { c.reset = true; }
+    core.layout.end(u);
+    w.label(u, "up/down double or halve, space ramps, s shocks, r resets");
+    w.label(u, "drag to turn, wheel to zoom, tab hides, esc quits");
 }
 
 # build the panel into blit's frame
 # ---
 # h:    the panel's scratch
-# ui:   the blit context, between begin and end
+# u:    the blit ui, between begin and end
 # st:   the frame readings
 # r:    the rest of the readings
 # ramp: the ramp, for its best count and budget
 # c:    the controls, changed in place
-pub fun hud_build(h: *Hud, ui: *bctx.Context, st: *stats.Stats, r: *Readout, ramp: *Ramp, c: *Controls) {
+pub fun hud_build(h: *Hud, u: *core.Ui, st: *stats.Stats, r: *Readout, ramp: *Ramp, c: *Controls) {
     h.used = 0;
-    var win: bw.Window = bw.window("swarm", bctx.px(ui, 16.0), bctx.px(ui, 16.0), 0.0, 0.0);
-    win.flags = bw.WINDOW_AUTO_SIZE;
-    val wa: bw.WindowArea = bw.begin_window(ui, win);
-    if (wa.body != 0) {
-        readouts(h, ui, st, r, ramp);
-        controls(h, ui, c, r);
-    }
-    bw.end_window(ui, wa);
+    core.layout.put(u, core.Rect{x: 16.0, y: 16.0, w: 480.0, h: 0.0});
+    val p: w.Panel = w.begin_panel(u, "swarm");
+    readouts(h, u, st, r, ramp);
+    controls(h, u, c, r);
+    w.end_panel(u, p);
 }
