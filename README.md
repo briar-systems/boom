@@ -542,7 +542,9 @@ beside it.
 
 `BlitRenderer` draws a blit ui's finished frame in any `Pass`. It mirrors
 blit's atlas pages into boom textures, uploading only the rows blit wrote. It
-copies blit's indexed list into the frame once with `pass_list` and draws each
+takes the triangles blit's stock backend expands from the frame's primitives
+(`blit.core.triangles`), copies that indexed list into the frame once with
+`pass_list` in the 16-byte layout of `vertex_format_list`, and draws each
 command as a span of its indices with `pass_draw_list`, cut to the command's
 clip with `pass_set_clip` and blended premultiplied, allocating nothing per
 frame. blit's device pixels are the framebuffer's, as boom's overlay pass and
