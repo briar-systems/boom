@@ -77,6 +77,7 @@ use boom.graphics.texture.Texture;
 use boom.graphics.texture.texture_owned;
 use boom.graphics.texture.texture_release_owned;
 use boom.graphics.texture.texture_upload_region;
+use boom.graphics.vertex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -305,10 +306,10 @@ pub fun blit_draw(br: *BlitRenderer, p: *Pass) err[Error] {
 }
 
 test vert__matches_the_ui_layout {
-    # pass_list reads eight f32 at a 32-byte stride
-    if ($size_of(btess.Vert) != 32)      { ret 1; }
-    if ($offset_of(btess.Vert, u) != 8)  { ret 2; }
-    if ($offset_of(btess.Vert, r) != 16) { ret 3; }
+    # pass_list reads two f32, two unorm16 and four unorm8 at a 16-byte stride
+    if ($size_of(btess.Vert) != 16)      { ret 1; }
+    if ($offset_of(btess.Vert, uv) != 8) { ret 2; }
+    if ($offset_of(btess.Vert, c) != 12) { ret 3; }
     if (BLIT_PAGES != batlas.PAGE_MAX)   { ret 4; }
     ret 0;
 }
