@@ -1,19 +1,18 @@
 # blit's gallery drawn by boom, with TrueType text.
 #
 # The window hosts blit's own demo gallery (blit demo/gallery, a dependency
-# here): every widget, layout and style blit has, each section beside its
-# code, with the text section's fields to type and compose into. Over it
-# floats one more blit window, boom's own: two images blit only knows by
-# handle, a boom Texture and an offscreen target with a cube spinning in it,
-# a consumer span that hands a rect back to boom, which draws a sprite there
-# in blit's paint order, and a scale control that switches blit's interface
-# scale between 100% and 200%, the text rasterised again at the new size
-# rather than stretched. It counts the frames the loop has drawn.
+# here): every widget, layout and style blit has, with the text section's
+# fields to type and compose into. Over it floats one more blit window, boom's
+# own: two images blit only knows by handle, an offscreen target with a cube
+# spinning in it and a boom Texture, a canvas whose input pans a boom texture
+# drawn into it in blit's paint order, and a scale control that switches
+# blit's interface scale between 100% and 200%, the text rasterised again at
+# the new size rather than stretched. It counts the frames the loop has drawn.
 #
-# Input reaches blit through gfx.BlitInput, which also serves what blit asks
-# back: the clipboard, the pointer shape and when to draw again. While nothing
-# moves (the spin at zero) and nothing is pending the loop sleeps until input,
-# and the frame count stands still.
+# Input reaches blit through gfx.BlitInput, which also serves what blit's
+# output asks back: the clipboard, the pointer shape and when to draw again.
+# While nothing moves (the spin at zero) and nothing is pending the loop
+# sleeps until input, and the frame count stands still.
 #
 # The font is the DejaVu subset boom's own tests use, embedded from the copy of
 # boom this root resolves under dep/, so the demo runs from anywhere.
@@ -24,20 +23,17 @@
 #                    them back and check what reached the pixels, then exit
 #
 # THE CHECK. Text is drawn white on black into an offscreen target at each
-# scale, next to a blit image of a solid red boom texture, a consumer span boom
-# fills with a solid green sprite, a quad clipped away entirely and a quad
-# whose middle alone survives its scissor. At 200% the text must be twice as
+# scale, next to a blit image of a solid red boom texture sampled nearest, one
+# of a solid green texture sampled linear, a quad clipped away entirely and a
+# quad whose middle alone survives its scissor. At 200% the text must be twice as
 # tall and carry about four times the ink. Its anti-aliased edge pixels must grow about twice, as an
 # outline rasterised at twice the size does: the same glyphs stretched from
 # 100% would grow them four times over, since every edge texel becomes a two
 # by two block.
 
-use bctx:  blit.context;
-use bdraw: blit.draw;
-use binp:  blit.input;
-use blay:  blit.layout;
-use bval:  blit.value;
-use bw:    blit.widget;
+use blit.core;
+use w: blit.widgets;
+use blit.widgets.window;
 use boom.app.App;
 use boom.context.Config;
 use boom.context.Context;
@@ -90,17 +86,14 @@ val CHECK_BYTES: usize = 196608;
 val CHECK_SPLIT: i32 = 400;
 val CHECK_TEXT:  str = "Hamburgefonstiv";
 
-# the consumer span the panel and the check place, which boom fills with a sprite
-val SPAN_SPRITE: u64 = 1;
-
 # what the check read back at one scale
 # ---
 # ink:     pixels brighter than half
 # partial: anti-aliased pixels, neither background nor full coverage
 # top:     topmost inked row
 # bottom:  bottom inked row
-# red:     whether the image's centre came out red
-# green:   whether the consumer span's centre came out green
+# red:     whether the nearest image's centre came out red
+# green:   whether the linear image's centre came out green
 # cut:     whether the scissored quad drew inside its clip and nowhere else
 rec Shot {
     ink:     usize;
@@ -117,7 +110,7 @@ rec Game {
     renderer:  gfx.Renderer;
     typeface:  gfx.Typeface;
     glyphs:    gfx.BlitGlyphs;
-    ui:        bctx.Context;
+    ui:        core.Ui;
     input:     gfx.BlitInput;
     blit:      gfx.BlitRenderer;
     mesh:      gfx.Mesh;
@@ -133,10 +126,11 @@ rec Game {
     shots:     [2]Shot;
     stage:     usize;
     spin:      f32;
+    pan:       core.Vec2;
     speed:     f32;
     scale:     usize;
     frames:    u64;
-    gallery:   app.Gallery;
+    gallery:   app.App;
     check:     bool;
     ready:     bool;
     failures:  usize;
@@ -220,6 +214,7 @@ fun on_init(ctx: *Context) {
     g.stage    = 0;
     g.spin     = 0.0;
     g.speed    = 0.0;
+    g.pan      = core.Vec2{};
     g.frames   = 0;
     g.failures = 0;
     g.shot     = nil;
@@ -237,14 +232,14 @@ fun on_init(ctx: *Context) {
     }
     val d: *gfx.Device = gfx.renderer_device(?g.renderer);
 
-    # blit's text: a boom typeface, sized as a blit glyph source
+    # blit's text: a boom typeface as blit's default face
     val tf: res[gfx.Typeface, gfx.Error] = gfx.typeface_from_static(?g.a, ?DEJAVU[0], $length_of(DEJAVU));
     if (sel tf.err) {
         abort(ctx, "typeface error", tf.err);
         ret;
     }
     g.typeface = tf.ok;
-    val gs: res[gfx.BlitGlyphs, gfx.Error] = gfx.blit_glyphs(?g.a, ?g.typeface, PIXELS,
+    val gs: res[gfx.BlitGlyphs, gfx.Error] = gfx.blit_glyphs(?g.a, ?g.typeface,
         gfx.FontSizeMode.line_height{}, gfx.FontRaster.smooth{});
     if (sel gs.err) {
         abort(ctx, "glyph source error", gs.err);
@@ -252,26 +247,23 @@ fun on_init(ctx: *Context) {
     }
     g.glyphs = gs.ok;
 
-    val ui: err[allo.Error] = bctx.init(?g.ui, ?g.a);
+    val ui: err[allo.Error] = core.init(?g.ui, ?g.a);
     if (sel ui.err) {
-        print.eprintln("could not make the blit context");
+        print.eprintln("could not make the blit ui");
         context_fail(ctx, 1);
         ret;
     }
-    bctx.set_glyph_source(?g.ui, gfx.blit_glyphs_source(?g.glyphs));
-    g.input = gfx.blit_input(?g.a, ctx);
+    core.text.set_face(?g.ui.text, gfx.blit_glyphs_source(?g.glyphs));
+    g.ui.theme.font.size = PIXELS;
+    g.ui.theme.mono.size = PIXELS;
+    g.input              = gfx.blit_input(?g.a, ctx);
     val br: res[gfx.BlitRenderer, gfx.Error] = gfx.blit_renderer(d, ?g.ui);
     if (sel br.err) {
         abort(ctx, "blit renderer error", br.err);
         ret;
     }
     g.blit = br.ok;
-    gfx.blit_renderer_on_span(?g.blit, on_span, g::ptr);
-    if (!app.make(?g.gallery, ?g.a)) {
-        print.eprintln("could not make the gallery");
-        context_fail(ctx, 1);
-        ret;
-    }
+    app.init(?g.gallery);
 
     var verts:   [192]f32;
     var indices: [36]u32;
@@ -348,82 +340,90 @@ fun on_tick(ctx: *Context) {
 }
 
 fun apply_scale(g: *Game) {
-    if (g.scale == 1) { bctx.set_scale(?g.ui, 2.0); }
-    or                { bctx.set_scale(?g.ui, 1.0); }
+    if (g.scale == 1) { core.ui.set_scale(?g.ui, 2.0); }
+    or                { core.ui.set_scale(?g.ui, 1.0); }
 }
 
-# boom's half of a consumer span: a sprite filling the span's rect
-fun on_span(user: ptr, p: *gfx.Pass, span: gfx.BlitSpan) {
-    val g: *Game = user::*Game;
-    if (span.id != SPAN_SPRITE) { ret; }
-    var tex: *gfx.Texture = ?g.checker;
-    if (g.check) { tex = ?g.green; }
-    gfx.pass_draw_sprite(p, opt[*gfx.Texture].some{tex},
-        gfx.rect(span.x0, span.y0, span.x1 - span.x0, span.y1 - span.y0), gm.vec4(1.0, 1.0, 1.0, 1.0));
+# a texture's handle for blit, sampled nearest or linear
+fun handle(t: *gfx.Texture, linear: bool) u64 {
+    if (linear) { ret gfx.blit_texture(t, gfx.TextureFilter.linear{}); }
+    ret gfx.blit_texture(t, gfx.TextureFilter.nearest{});
 }
 
 # boom's window, floating over the gallery
 fun boom_window(g: *Game) {
-    val ui:  *bctx.Context = ?g.ui;
-    var win: bw.Window     = bw.window("boom", ui.sw - bctx.px(ui, 280.0), bctx.px(ui, 40.0), 0.0, 0.0);
-    win.flags = bw.WINDOW_AUTO_SIZE;
-    val wa: bw.WindowArea = bw.begin_window(ui, win);
-    if (wa.body != 0) {
-        var buf: [32]u8;
-        bw.text(ui, "frames drawn");
-        bw.same_line(ui);
-        bw.text(ui, bval.format(bval.U64, bval.num[u64](g.frames), ?buf[0]));
+    val u:  *core.Ui      = ?g.ui;
+    val at: window.Window = window.Window{rect: core.Rect{x: u.screen.w - 296.0, y: 40.0, w: 280.0, h: 480.0}};
+    val wn: window.Win    = window.begin(u, "boom", at);
+    if (wn.open) {
+        var buf: [core.text.NUMBER]u8;
+        core.layout.row(u);
+        w.label(u, "frames drawn");
+        w.label(u, core.text.number(?buf, g.frames::f64, 0));
+        core.layout.end(u);
         var labels: [2]str = [2]str{"100%", "200%"};
-        bw.segmented(ui, ?labels[0], 2, ?g.scale);
-        bw.slider_f(ui, "spin", ?g.speed, 0.0, 4.0);
-        bw.text(ui, "a RenderTarget:");
-        val view: u64 = gfx.blit_texture(gfx.render_target_texture(?g.view));
-        bw.image(ui, bdraw.whole(view, bdraw.FILTER_LINEAR), bctx.px(ui, VIEW_W::f32),
-            bctx.px(ui, VIEW_H::f32));
-        bw.text(ui, "a boom Texture:");
-        bw.image(ui, bdraw.whole(gfx.blit_texture(?g.checker), bdraw.FILTER_NEAREST),
-            bctx.px(ui, 64.0), bctx.px(ui, 64.0));
-        bw.text(ui, "a consumer span boom draws:");
-        val sw: f32       = bctx.px(ui, 96.0);
-        val sh: f32       = bctx.px(ui, 24.0);
-        val at: bctx.Area = bw.place(ui, blay.fixed(sw), blay.fixed(sh), sw, sh);
-        bctx.custom(ui, at.x0, at.y0, at.x1, at.y1, SPAN_SPRITE, 0);
+        w.segmented(u, ?labels[0], 2, ?g.scale);
+        w.slider(u, "spin", ?g.speed, w.Range{lo: 0.0, hi: 4.0, places: 2});
+        w.label(u, "a RenderTarget:");
+        w.image(u, "view", handle(gfx.render_target_texture(?g.view), true),
+            core.layout.px(VIEW_W::f32), core.layout.px(VIEW_H::f32));
+        w.label(u, "a boom Texture:");
+        w.image(u, "checker", handle(?g.checker, false), core.layout.px(64.0), core.layout.px(64.0));
+        w.label(u, "a canvas, drag to pan:");
+        val c: w.Canvas = w.begin_canvas(u, "pan", core.layout.fill(), core.layout.px(64.0));
+        # a window half the texture wide, its height kept to the canvas's aspect
+        val uw: f32 = 0.5;
+        val uh: f32 = uw * c.rect.h / c.rect.w;
+        if ((c.down & core.io.BUTTON_LEFT) != 0) {
+            g.pan.x = core.geom.clamp(g.pan.x - c.delta.x * uw / c.rect.w, 0.0, 1.0 - uw);
+            g.pan.y = core.geom.clamp(g.pan.y - c.delta.y * uh / c.rect.h, 0.0, 1.0 - uh);
+        }
+        val uv: core.Rect = core.Rect{x: g.pan.x, y: g.pan.y, w: uw, h: uh};
+        core.draw.image(?u.dl, handle(?g.checker, false), c.rect, uv, core.rgb(1.0, 1.0, 1.0));
+        w.end_canvas(u, c);
     }
-    bw.end_window(ui, wa);
+    window.end(u, wn);
 }
 
 # the interface: the gallery, then boom's window over it
 fun build_ui(ctx: *Context, g: *Game, w: f32, h: f32) {
     apply_scale(g);
-    bctx.begin(?g.ui, gfx.blit_input_frame(?g.input, ctx), w, h);
-    app.ui(?g.ui, (?g.gallery)::ptr);
+    core.begin(?g.ui, gfx.blit_input_frame(?g.input, ctx), w, h);
+    app.frame(?g.ui, ?g.gallery);
     boom_window(g);
-    bctx.end(?g.ui);
-    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, ?g.ui, ctx);
+    val out: core.Output = core.end(?g.ui);
+    if (g.gallery.quit) { context_stop(ctx); }
+    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, out, ctx);
     if (sel served.err) { print.eprintln("could not copy the clipboard for a paste"); }
     # a moving picture needs every frame, and blit's request covers the rest
     if (g.speed > 0.0) { context_wake(ctx, Wake.now{}); }
 }
 
-# the check's frame: text, an image and a quad clipped away entirely
+# a rect in the check target's device pixels, in blit's logical pixels
+fun device(u: *core.Ui, x0: f32, y0: f32, x1: f32, y1: f32) core.Rect {
+    val k: f32 = u.scale;
+    ret core.Rect{x: x0 / k, y: y0 / k, w: (x1 - x0) / k, h: (y1 - y0) / k};
+}
+
+# the check's frame: text, two images and two clipped quads, placed in device pixels
 fun build_check(g: *Game) {
     apply_scale(g);
-    var in: binp.Input;
-    bctx.begin(?g.ui, in, CHECK_W::f32, CHECK_H::f32);
-    val ui:    *bctx.Context = ?g.ui;
-    val white: bdraw.Color   = bdraw.rgba(1.0, 1.0, 1.0, 1.0);
-    bctx.text_at(ui, CHECK_TEXT, 8.0, 8.0, white);
-    bctx.image_at(ui, bdraw.whole(gfx.blit_texture(?g.red), bdraw.FILTER_NEAREST),
-        440.0, 24.0, 480.0, 64.0, white);
-    bctx.custom(ui, 484.0, 24.0, 508.0, 64.0, SPAN_SPRITE, 0);
-    bctx.push_clip(ui, 0.0, 0.0, 4.0, 4.0);
-    bctx.quad(ui, 100.0, 60.0, 300.0, 90.0, white);
-    bctx.pop_clip(ui);
+    var in: core.Input;
+    core.begin(?g.ui, in, CHECK_W::f32, CHECK_H::f32);
+    val u:     *core.Ui   = ?g.ui;
+    val white: core.Color = core.rgb(1.0, 1.0, 1.0);
+    val whole: core.Rect  = core.Rect{x: 0.0, y: 0.0, w: 1.0, h: 1.0};
+    core.text.draw_text(?u.text, ?u.dl, u.theme.font, CHECK_TEXT, 8.0 / u.scale, 8.0 / u.scale, white);
+    core.draw.image(?u.dl, handle(?g.red, false), device(u, 440.0, 24.0, 480.0, 64.0), whole, white);
+    core.draw.image(?u.dl, handle(?g.green, true), device(u, 484.0, 24.0, 508.0, 64.0), whole, white);
+    core.draw.push_clip(?u.dl, device(u, 0.0, 0.0, 4.0, 4.0));
+    core.draw.rect(?u.dl, device(u, 100.0, 60.0, 300.0, 90.0), white);
+    core.draw.pop_clip(?u.dl);
     # left whole on the CPU, so only the scissor keeps its ends dark
-    bctx.push_clip(ui, 412.0, 70.0, 428.0, 92.0);
-    bctx.quad(ui, 404.0, 72.0, 436.0, 90.0, white);
-    bctx.pop_clip(ui);
-    bctx.end(ui);
+    core.draw.push_clip(?u.dl, device(u, 412.0, 70.0, 428.0, 92.0));
+    core.draw.rect(?u.dl, device(u, 404.0, 72.0, 436.0, 90.0), white);
+    core.draw.pop_clip(?u.dl);
+    core.end(u);
 }
 
 # shot: the target's readback, RGBA
@@ -465,7 +465,7 @@ fun judge(g: *Game) {
     if (two.ink == 0)                 { fail(g, "text at 200% drew no ink"); }
     if (!one.red)                     { fail(g, "the image of a boom texture did not come out red at 100%"); }
     if (!two.red)                     { fail(g, "the image of a boom texture did not come out red at 200%"); }
-    if (!one.green || !two.green)     { fail(g, "the consumer span did not call back into boom to draw green"); }
+    if (!one.green || !two.green)     { fail(g, "the image sampled linear did not come out green"); }
     if (!one.cut || !two.cut)         { fail(g, "the scissored quad was not cut to its clip"); }
     if (one.ink == 0 || two.ink == 0) { ret; }
     val h1: i32 = one.bottom - one.top + 1;
@@ -478,8 +478,8 @@ fun judge(g: *Game) {
     if (g.failures != 0) { ret; }
     print.printlnf("PASS: 100% text: {} px of ink, {} rows, {} edge px", one.ink, h1, one.partial);
     print.printlnf("PASS: 200% text: {} px of ink, {} rows, {} edge px", two.ink, h2, two.partial);
-    print.println("PASS: a blit image of a boom texture drew its texels");
-    print.println("PASS: a consumer span called back into boom, and a run was cut to its scissor");
+    print.println("PASS: blit images of boom textures drew their texels, sampled nearest and linear");
+    print.println("PASS: a command was cut to its scissor");
     print.printlnf("PASS: {} atlas page(s) mirrored, {} draws dropped",
         gfx.blit_renderer_pages(?g.blit), gfx.renderer_dropped(?g.renderer));
 }
@@ -589,14 +589,13 @@ fun on_dnit(ctx: *Context) {
     gfx.texture_delete(d, ?g.red);
     gfx.texture_delete(d, ?g.checker);
     gfx.mesh_delete(d, ?g.mesh);
-    # the renderer before the context it draws, the context before its glyph
-    # source, the source before its typeface
+    # the renderer before the ui it draws, the ui before its glyph source, the
+    # source before its typeface
     gfx.blit_renderer_delete(?g.blit);
-    if (!app.unmake(?g.gallery, ?g.a)) { print.eprintln("the gallery could not be freed"); }
     val unbound: err[allo.Error] = gfx.blit_input_delete(?g.input);
     if (sel unbound.err) { print.eprintln("the blit input could not be freed"); }
-    val freed: err[allo.Error] = bctx.free(?g.ui);
-    if (sel freed.err) { print.eprintln("the blit context could not be freed"); }
+    val freed: err[allo.Error] = core.free(?g.ui);
+    if (sel freed.err) { print.eprintln("the blit ui could not be freed"); }
     val gone: err[gfx.Error] = gfx.blit_glyphs_delete(?g.glyphs);
     if (sel gone.err) { abort(ctx, "glyph source delete error", gone.err); }
     val tf: err[gfx.Error] = gfx.typeface_delete(?g.typeface);

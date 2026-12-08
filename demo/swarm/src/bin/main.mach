@@ -23,8 +23,7 @@
 # frames the display does not pace, so the demo asks for mailbox presentation
 # where the surface offers it, immediate otherwise, and the panel switches.
 #
-# The font is the DejaVu subset boom's own tests use, embedded from the copy of
-# boom this root resolves under dep/, so the demo runs from anywhere.
+# The panel draws in blit's own pixel face, which blit carries as data.
 #
 #   swarm                     the interactive demo
 #   swarm --path P            gpu, cpu or draws, gpu by default
@@ -38,7 +37,7 @@
 #   swarm --bench SECONDS     ramp for that long unpaced, print what held, exit
 #   swarm --frames N          draw N frames, print the readings, exit
 
-use bctx: blit.context;
+use blit.core;
 use boom.app.App;
 use boom.context.Config;
 use boom.context.Context;
@@ -84,12 +83,6 @@ use swarm.scene;
 use swarm.shapes;
 use swarm.stats;
 use swarm.world;
-
-#[embed("../../dep/boom/res/test/fonts/DejaVuSans-subset.ttf")]
-val DEJAVU: [_]u8;
-
-# the face's line height
-val PIXELS: f32 = 16.0;
 
 # how hard a shock throws the swarm outward, in units a second
 val SHOCK: f32 = 16.0;
@@ -147,9 +140,7 @@ rec Flock {
 rec Game {
     a:        allo.Allocator;
     renderer: gfx.Renderer;
-    typeface: gfx.Typeface;
-    glyphs:   gfx.BlitGlyphs;
-    ui:       bctx.Context;
+    ui:       core.Ui;
     input:    gfx.BlitInput;
     blit:     gfx.BlitRenderer;
     scene:    scene.Scene;
@@ -286,13 +277,13 @@ fun on_init(ctx: *Context) {
         glow:    0.5,
         fog:     0.012,
         orbit:   0.12,
-        ramp:    0,
+        ramp:    false,
         present: 0,
         shock:   false,
         reset:   false,
         moved:   false,
     };
-    if (g.ramp.on) { g.controls.ramp = 1; }
+    g.controls.ramp = g.ramp.on;
     val made: err[allo.Error] = page.make(?g.a);
     if (sel made.err) {
         print.eprintln("could not make the page allocator");
@@ -308,26 +299,12 @@ fun on_init(ctx: *Context) {
     val d: *gfx.Device = gfx.renderer_device(?g.renderer);
     g.device = gfx.renderer_device_info(?g.renderer);
 
-    val tf: res[gfx.Typeface, gfx.Error] = gfx.typeface_from_static(?g.a, ?DEJAVU[0], $length_of(DEJAVU));
-    if (sel tf.err) {
-        abort(ctx, "typeface error", tf.err);
-        ret;
-    }
-    g.typeface = tf.ok;
-    val gs: res[gfx.BlitGlyphs, gfx.Error] = gfx.blit_glyphs(?g.a, ?g.typeface, PIXELS,
-        gfx.FontSizeMode.line_height{}, gfx.FontRaster.smooth{});
-    if (sel gs.err) {
-        abort(ctx, "glyph source error", gs.err);
-        ret;
-    }
-    g.glyphs = gs.ok;
-    val ui: err[allo.Error] = bctx.init(?g.ui, ?g.a);
+    val ui: err[allo.Error] = core.init(?g.ui, ?g.a);
     if (sel ui.err) {
-        print.eprintln("could not make the blit context");
+        print.eprintln("could not make the blit ui");
         context_fail(ctx, 1);
         ret;
     }
-    bctx.set_glyph_source(?g.ui, gfx.blit_glyphs_source(?g.glyphs));
     g.input = gfx.blit_input(?g.a, ctx);
     val br: res[gfx.BlitRenderer, gfx.Error] = gfx.blit_renderer(d, ?g.ui);
     if (sel br.err) {
@@ -375,8 +352,9 @@ fun on_init(ctx: *Context) {
 
 # turn and zoom the camera from the pointer, where the pointer is off the panel
 fun steer(g: *Game, in: *inp.Input) {
-    val o:    *Orbiter = ?g.orbiter;
-    val free: bool     = in.pointer_in && bctx.widget_at(?g.ui, in.mouse_x::f32, in.mouse_y::f32) == 0;
+    val o: *Orbiter = ?g.orbiter;
+    # blit's hover is the topmost claim under the pointer as its last frame began
+    val free: bool = in.pointer_in && g.ui.hover == 0;
     if (inp.button_pressed(in, inp.BUTTON_LEFT) && free) { o.dragging = true; }
     if (!inp.button_down(in, inp.BUTTON_LEFT))           { o.dragging = false; }
     if (o.dragging) {
@@ -406,7 +384,7 @@ fun on_tick(ctx: *Context) {
         c.want  = c.want / 2;
         c.moved = true;
     }
-    if (inp.key_pressed(in, inp.KEY_SPACE)) { c.ramp = 1 - c.ramp; }
+    if (inp.key_pressed(in, inp.KEY_SPACE)) { c.ramp = !c.ramp; }
     if (inp.key_pressed(in, inp.KEY_R))     { c.reset = true; }
     if (inp.key_pressed(in, inp.KEY_S))     { c.shock = true; }
     if (inp.key_pressed(in, inp.KEY_TAB))   { g.shown = !g.shown; }
@@ -417,7 +395,7 @@ fun on_tick(ctx: *Context) {
 # act on what the panel and the keys changed this frame
 fun apply_controls(ctx: *Context, g: *Game) {
     val c: *hud.Controls = ?g.controls;
-    g.ramp.on = c.ramp != 0;
+    g.ramp.on = c.ramp;
     # what the ramp found no longer describes a different path or shape
     if (c.path != g.flock.path) {
         flock_switch(?g.flock, c.path);
@@ -442,10 +420,10 @@ fun apply_controls(ctx: *Context, g: *Game) {
 }
 
 fun build_ui(ctx: *Context, g: *Game, w: f32, h: f32) {
-    bctx.begin(?g.ui, gfx.blit_input_frame(?g.input, ctx), w, h);
+    core.begin(?g.ui, gfx.blit_input_frame(?g.input, ctx), w, h);
     if (g.shown) { hud.hud_build(?g.hud, ?g.ui, ?g.stats, ?g.readout, ?g.ramp, ?g.controls); }
-    bctx.end(?g.ui);
-    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, ?g.ui, ctx);
+    val out:    core.Output     = core.end(?g.ui);
+    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, out, ctx);
     if (sel served.err) { print.eprintln("could not copy the clipboard for a paste"); }
     # the swarm never stands still, so every frame is drawn
     context_wake(ctx, Wake.now{});
@@ -659,17 +637,12 @@ fun on_dnit(ctx: *Context) {
     }
     val freed_scene: err[allo.Error] = scene.scene_free(?g.scene, ?g.a, ?g.renderer);
     if (sel freed_scene.err) { print.eprintln("the scene could not be freed"); }
-    # the renderer before the context it draws, the context before its glyph
-    # source, the source before its typeface
+    # the renderer before the ui it draws
     gfx.blit_renderer_delete(?g.blit);
     val unbound: err[allo.Error] = gfx.blit_input_delete(?g.input);
     if (sel unbound.err) { print.eprintln("the blit input could not be freed"); }
-    val freed: err[allo.Error] = bctx.free(?g.ui);
-    if (sel freed.err) { print.eprintln("the blit context could not be freed"); }
-    val gone: err[gfx.Error] = gfx.blit_glyphs_delete(?g.glyphs);
-    if (sel gone.err) { abort(ctx, "glyph source delete error", gone.err); }
-    val tf: err[gfx.Error] = gfx.typeface_delete(?g.typeface);
-    if (sel tf.err) { abort(ctx, "typeface delete error", tf.err); }
+    val freed: err[allo.Error] = core.free(?g.ui);
+    if (sel freed.err) { print.eprintln("the blit ui could not be freed"); }
     val down: err[gfx.Error] = gfx.renderer_dnit(?g.renderer);
     if (sel down.err) { abort(ctx, "renderer refused to shut down", down.err); }
 }

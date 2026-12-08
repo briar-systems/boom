@@ -3,7 +3,12 @@
 # Frame time is the wall clock between one frame's start and the next, which is
 # what a player feels. Over each second it is also summed into a frame rate, an
 # average and a worst frame, because a single frame's number flickers too fast
-# to read. The CPU's sections and the GPU's ranges are smoothed the same way.
+# to read.
+#
+# The chart's history is sampled on the clock, not per frame, so it covers the
+# same span of time and scrolls at the same speed whatever the frame rate. Each
+# sample is the frame time averaged over its SAMPLE_MS, weighted by how much of
+# the sample each frame covered, so a long frame fills every sample it spans. The CPU's sections and the GPU's ranges are smoothed the same way.
 #
 # Sections are named by index into the tables below, so a new one is a row in
 # its table and a call where it is measured, and the panel and the report pick
@@ -20,8 +25,11 @@ use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 
-# frames kept for the chart
-pub val HISTORY: usize = 240;
+# samples kept for the chart, three seconds of them
+pub val HISTORY: usize = 300;
+
+# the time one sample of the chart covers
+pub val SAMPLE_MS: f32 = 10.0;
 
 # the CPU's sections of a frame
 pub val CPU_SIM:      usize  = 0;
@@ -55,7 +63,10 @@ rec Window {
 
 # the readings
 # ---
-# frame:   frame times in ms, oldest first
+# frame:   sampled frame times in ms, a ring whose oldest sample is at head
+# head:    the oldest sample in frame
+# acc:     the open sample's frame time weighted by the ms each frame covered
+# fill:    ms of the open sample covered so far
 # last:    when the previous frame started
 # started: whether there was a previous frame
 # open:    the second being summed
@@ -67,7 +78,10 @@ rec Window {
 # gpu_on:  whether each GPU range has a reading
 # frames:  frames counted since the start
 pub rec Stats {
-    frame:   [240]f32;
+    frame:   [300]f32;
+    head:    usize;
+    acc:     f32;
+    fill:    f32;
     last:    Instant;
     started: bool;
     open:    Window;
@@ -98,6 +112,9 @@ pub fun stats_new() Stats {
         s.gpu_on[i] = false;
         i           = i + 1;
     }
+    s.head    = 0;
+    s.acc     = 0.0;
+    s.fill    = 0.0;
     s.started = false;
     s.open    = Window{ms: 0.0, worst: 0.0, n: 0, span: 0.0};
     s.fps     = 0.0;
@@ -121,6 +138,31 @@ pub fun since(t0: InstantClock) Duration {
     ret 0;
 }
 
+# the i-th sample of the history, oldest first
+pub fun stats_sample(s: *Stats, i: usize) f32 {
+    ret s.frame[(s.head + i) % HISTORY];
+}
+
+# spread a frame of dt ms over the samples it covers, closing each one it fills
+fun sample(s: *Stats, dt: f32) {
+    var left:   f32   = dt;
+    var closed: usize = 0;
+    for (left > 0.0 && closed < HISTORY) {
+        var take: f32 = SAMPLE_MS - s.fill;
+        if (left < take) { take = left; }
+        s.acc  = s.acc + dt * take;
+        s.fill = s.fill + take;
+        left   = left - take;
+        if (s.fill >= SAMPLE_MS) {
+            s.frame[s.head] = s.acc / s.fill;
+            s.head          = (s.head + 1) % HISTORY;
+            s.acc           = 0.0;
+            s.fill          = 0.0;
+            closed          = closed + 1;
+        }
+    }
+}
+
 fun follow(v: *f32, x: f32) {
     @v = @v + (x - @v) * FOLLOW;
 }
@@ -141,12 +183,7 @@ pub fun stats_frame(s: *Stats) f32 {
     val dt: f32 = ms(instant_sub(now.ok, s.last));
     s.last = now.ok;
 
-    var i: usize = 1;
-    for (i < HISTORY) {
-        s.frame[i - 1] = s.frame[i];
-        i              = i + 1;
-    }
-    s.frame[HISTORY - 1] = dt;
+    sample(s, dt);
 
     s.open.ms   = s.open.ms + dt::f64;
     s.open.n    = s.open.n + 1;
