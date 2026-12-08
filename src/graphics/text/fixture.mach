@@ -8,7 +8,7 @@
 # Expected metrics are the subset's own hmtx values, read with fontTools when
 # the subset was made: units per em 2048, ascent 1901, descent -483.
 
-use gly: blit.glyph;
+use gly: blit.core.glyph;
 use boom.graphics.blitui.glyphs.BlitGlyphs;
 use boom.graphics.blitui.glyphs.blit_glyphs;
 use boom.graphics.blitui.glyphs.blit_glyphs_delete;
@@ -253,17 +253,17 @@ test text_measure__never_admits_atlas {
     ret 0;
 }
 
-test blit_glyphs__truetype_at_blit_scale {
+test blit_glyphs__truetype_at_blit_px {
     var a: allo.Allocator;
     if (!pages(?a)) { ret 1; }
     val made: res[Typeface, Error] = dejavu(?a);
     if (!sel made.ok) { ret 2; }
     var t:       Typeface               = made.ok;
-    val sourced: res[BlitGlyphs, Error] = blit_glyphs(?a, ?t, 16.0, FontSizeMode.line_height{},
+    val sourced: res[BlitGlyphs, Error] = blit_glyphs(?a, ?t, FontSizeMode.line_height{},
         FontRaster.smooth{});
     if (!sel sourced.ok) { ret 3; }
-    var g:   BlitGlyphs      = sourced.ok;
-    val src: gly.GlyphSource = blit_glyphs_source(?g);
+    var g:   BlitGlyphs = sourced.ok;
+    val src: gly.Source = blit_glyphs_source(?g);
     # it does not shape, so blit maps codepoints to glyph ids itself
     if (src.shape != nil) { ret 23; }
 
@@ -271,10 +271,9 @@ test blit_glyphs__truetype_at_blit_scale {
     val held: err[Error] = typeface_delete(?t);
     if (!sel held.err) { ret 4; }
 
-    # a line is the face's span at the size, and the scale (a style's size
-    # times the interface scale) multiplies it
-    val one: gly.LineMetrics = src.line(src.self, 1.0);
-    val two: gly.LineMetrics = src.line(src.self, 2.0);
+    # a line is the face's span at px, a font's size times the interface scale
+    val one: gly.LineMetrics = src.line(src.self, 16.0);
+    val two: gly.LineMetrics = src.line(src.self, 32.0);
     if (one.ascent + one.descent != 16.0)                { ret 5; }
     if (two.ascent != 2.0 * one.ascent || two.gap < 0.0) { ret 6; }
 
@@ -282,8 +281,8 @@ test blit_glyphs__truetype_at_blit_scale {
     # rasterised at that size rather than stretched
     var a1: gly.Glyph;
     var a2: gly.Glyph;
-    if (!src.glyph(src.self, 0x41, 1.0, ?a1))                     { ret 7; }
-    if (!src.glyph(src.self, 0x41, 2.0, ?a2))                     { ret 8; }
+    if (!src.glyph(src.self, 0x41, 16.0, ?a1))                    { ret 7; }
+    if (!src.glyph(src.self, 0x41, 32.0, ?a2))                    { ret 8; }
     if (a1.advance != units(1401.0, 16.0))                        { ret 9; }
     if (a2.advance != 2.0 * a1.advance)                           { ret 10; }
     if (a1.w == 0 || a2.w < 2 * a1.w - 1 || a2.h < 2 * a1.h - 1)  { ret 11; }
@@ -294,10 +293,10 @@ test blit_glyphs__truetype_at_blit_scale {
     # a space advances and draws nothing, and a codepoint the face lacks is
     # reported missing so blit falls back to its replacement
     var sp: gly.Glyph;
-    if (!src.glyph(src.self, 0x20, 1.0, ?sp) || sp.w != 0) { ret 14; }
-    if (sp.advance != units(651.0, 16.0))                  { ret 15; }
+    if (!src.glyph(src.self, 0x20, 16.0, ?sp) || sp.w != 0) { ret 14; }
+    if (sp.advance != units(651.0, 16.0))                   { ret 15; }
     var han: gly.Glyph;
-    if (src.glyph(src.self, 0x4F60, 1.0, ?han)) { ret 16; }
+    if (src.glyph(src.self, 0x4F60, 16.0, ?han)) { ret 16; }
 
     # coverage lands in the rows blit asked for, at its stride, and nowhere else
     val stride: usize = a2.w::usize + 3;
@@ -307,8 +306,8 @@ test blit_glyphs__truetype_at_blit_scale {
         cov[i] = 7;
         i      = i + 1;
     }
-    if (stride * a2.h::usize > 4096)                       { ret 17; }
-    if (!src.raster(src.self, 0x41, 2.0, ?cov[0], stride)) { ret 18; }
+    if (stride * a2.h::usize > 4096)                        { ret 17; }
+    if (!src.raster(src.self, 0x41, 32.0, ?cov[0], stride)) { ret 18; }
     var ink: usize = 0;
     var y:   usize = 0;
     for (y < a2.h::usize) {
@@ -355,7 +354,7 @@ test blit_glyphs__one_baseline_at_fractional_scales {
     val made: res[Typeface, Error] = dejavu(?a);
     if (!sel made.ok) { ret 2; }
     var t:       Typeface               = made.ok;
-    val sourced: res[BlitGlyphs, Error] = blit_glyphs(?a, ?t, 16.0, FontSizeMode.line_height{},
+    val sourced: res[BlitGlyphs, Error] = blit_glyphs(?a, ?t, FontSizeMode.line_height{},
         FontRaster.smooth{});
     if (!sel sourced.ok) { ret 3; }
     var g: BlitGlyphs = sourced.ok;
@@ -363,7 +362,7 @@ test blit_glyphs__one_baseline_at_fractional_scales {
         blit_glyphs_delete(?g);
         typeface_delete(?t);
     }
-    val src: gly.GlyphSource = blit_glyphs_source(?g);
+    val src: gly.Source = blit_glyphs_source(?g);
 
     # o a s dip below the baseline, x H z sit on it
     val cps:       [6]u32 = [6]u32{0x6F, 0x61, 0x73, 0x78, 0x48, 0x7A};
@@ -376,7 +375,7 @@ test blit_glyphs__one_baseline_at_fractional_scales {
         var ci:    usize = 0;
         for (ci < 6) {
             var gl: gly.Glyph;
-            if (!src.glyph(src.self, cps[ci], scale, ?gl)) { ret 4; }
+            if (!src.glyph(src.self, cps[ci], 16.0 * scale, ?gl)) { ret 4; }
             # the bitmap's edges are whole pixels from the pen and the baseline
             if (gl.x0 != pixel_floor(gl.x0) || gl.y0 != pixel_floor(gl.y0)) { ret 5; }
             if (gl.y1 - gl.y0 != gl.h::f32 || gl.x1 - gl.x0 != gl.w::f32)   { ret 6; }
@@ -395,8 +394,8 @@ test blit_glyphs__one_baseline_at_fractional_scales {
 
             # the outline is rasterised at that offset: a flat glyph inks the
             # row above the baseline, a round one only grazes the row below it
-            if (gl.w * gl.h > 4096)                                          { ret 10; }
-            if (!src.raster(src.self, cps[ci], scale, ?cov[0], gl.w::usize)) { ret 11; }
+            if (gl.w * gl.h > 4096)                                                 { ret 10; }
+            if (!src.raster(src.self, cps[ci], 16.0 * scale, ?cov[0], gl.w::usize)) { ret 11; }
             val last: u8 = row_peak(?cov[0], gl.w, gl.h - 1);
             if (round && (last == 0 || last >= 128))              { ret 12; }
             if (!round && last < 128)                             { ret 13; }

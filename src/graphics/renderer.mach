@@ -262,6 +262,7 @@ use boom.graphics.vertex.VertexFormat;
 use boom.graphics.vertex.vertex_format;
 use boom.graphics.vertex.vertex_format_eq;
 use boom.graphics.vertex.vertex_format_is_skinned;
+use boom.graphics.vertex.vertex_format_list;
 use boom.graphics.vertex.vertex_format_skinned;
 use boom.graphics.vertex.vertex_format_standard;
 use boom.graphics.vertex.vertex_format_ui;
@@ -374,6 +375,7 @@ pub rec Renderer {
     upload_count:    usize;
     upload_reserved: usize;
     ui_format:       VertexFormat;
+    list_format:     VertexFormat;
     width:           i32;
     height:          i32;
     frame_index:     usize;
@@ -535,6 +537,7 @@ pub fun renderer_init_requiring(r: *Renderer, window: *Window, present: PresentM
     cache_init(?r.pipes);
     r.ready_pipes = true;
     r.ui_format   = vertex_format_ui();
+    r.list_format = vertex_format_list();
 
     # The descriptor pool needs a set layout before any pipeline exists, so the
     # 2D pipeline is built first and its layout is what the pool allocates
@@ -2478,8 +2481,8 @@ pub fun batch_flush(p: *Pass) {
     # fragment stage decodes them first or they are encoded twice. A surface
     # that does not encode displays what is written, so they pass through.
     var decode: Vec4 = vec4(0.0, 0.0, 0.0, 0.0);
-    if (sel space.srgb && r.srgb)                                            { decode = vec4(1.0, 0.0, 0.0, 0.0); }
-    if (!bind_screen(p, PROGRAM_UI, p.shader2d, p.mat2d, tex, filt, decode)) { ret; }
+    if (sel space.srgb && r.srgb)                                                          { decode = vec4(1.0, 0.0, 0.0, 0.0); }
+    if (!bind_screen(p, ?r.ui_format, PROGRAM_UI, p.shader2d, p.mat2d, tex, filt, decode)) { ret; }
 
     var buf: vk.Buffer = stream_buffer(?r.stream, r.frame_index, block);
     if (buf == nil) {
@@ -2507,7 +2510,7 @@ pub fun batch_flush(p: *Pass) {
 # filt:    how it is sampled, or none to leave it to the material
 # decode:  the fragment stage's decode flags (see ScreenUniforms)
 # ret:     whether the draw may be recorded; a refusal is already counted
-fun bind_screen(p: *Pass, program: Program, sh: opt[*Shader], mat: opt[*Material],
+fun bind_screen(p: *Pass, fmt: *VertexFormat, program: Program, sh: opt[*Shader], mat: opt[*Material],
     tex: opt[*Texture], filt: opt[TextureFilter], decode: Vec4) bool {
     val r:     *Renderer  = p.renderer;
     val taken: opt[usize] = take_slot(p);
@@ -2571,7 +2574,7 @@ fun bind_screen(p: *Pass, program: Program, sh: opt[*Shader], mat: opt[*Material
         ret false;
     }
 
-    val pipe: res[*Pipeline, Error] = surface_pipeline(p, ?r.ui_format, program, sh);
+    val pipe: res[*Pipeline, Error] = surface_pipeline(p, fmt, program, sh);
     if (sel pipe.err) {
         r.dropped = r.dropped + 1;
         ret false;
@@ -3546,13 +3549,13 @@ fun indices_in_range(indices: *u32, count: usize, n: usize) bool {
 
 # Copy an indexed 2D draw list into the frame's arena.
 #
-# The vertices are in the shared 2D layout (vertex_format_ui) with their colours
-# premultiplied, and every index names one of them. A list with an index out of
+# The vertices are in the packed list layout (vertex_format_list), blit's, with
+# their colours premultiplied, and every index names one of them. A list with an index out of
 # range is refused rather than drawn, since such an index reads past the list
 # into whatever the arena holds next.
 # ---
 # p:            the open pass
-# vertices:     vertex data, vertex_count * 32 bytes
+# vertices:     vertex data, vertex_count * 16 bytes
 # vertex_count: how many vertices
 # indices:      u32 indices, three per triangle
 # index_count:  how many indices
@@ -3565,7 +3568,7 @@ pub fun pass_list(p: *Pass, vertices: ptr, vertex_count: usize, indices: *u32,
         r.dropped = r.dropped + 1;
         ret opt[List2D].none{};
     }
-    val stride: usize           = r.ui_format.stride::usize;
+    val stride: usize           = r.list_format.stride::usize;
     val verts:  opt[StreamSpan] = stream_push(?r.stream, ?r.vk, r.frame_index, vertices:~*u8,
         vertex_count * stride, stride);
     if (sel verts.none) {
@@ -3622,7 +3625,7 @@ pub fun pass_draw_list(p: *Pass, l: *List2D, start: usize, count: usize, texture
     if (sel space.srgb && r.srgb) { srgb = 1.0; }
     if (sel texels.straight)      { straight = 1.0; }
     val decode: Vec4 = vec4(srgb, 1.0, straight, 0.0);
-    if (!bind_screen(p, PROGRAM_UI_PREMULTIPLIED, opt[*Shader].none{}, opt[*Material].none{},
+    if (!bind_screen(p, ?r.list_format, PROGRAM_UI_PREMULTIPLIED, opt[*Shader].none{}, opt[*Material].none{},
         texture, opt[TextureFilter].some{filter}, decode)) { ret; }
 
     var vbuf: vk.Buffer = stream_buffer(?r.stream, r.frame_index, l.vblock);

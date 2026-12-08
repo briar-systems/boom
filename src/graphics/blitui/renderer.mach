@@ -1,67 +1,62 @@
-# The blit renderer: a blit context's draw list, drawn in a boom Pass.
+# The blit renderer: a blit ui's draw list, drawn in a boom Pass.
 #
 # blit (briar-systems/blit) builds a frame's UI as one indexed list of textured,
-# coloured triangles in pixel space, divided into runs that each sample one
-# texture under one scissor: a page of blit's own glyph atlas, or a texture the
-# game owns, named by an opaque handle blit only passes through. This is the
-# boom half of that contract. It mirrors the atlas pages into boom textures,
-# copies the list into the frame's arena once (pass_list), and draws each run
-# as a span of its indices (pass_draw_list) cut to the run's scissor.
+# coloured triangles in device pixels, divided into commands that each sample
+# one texture under one clip: a page of blit's own glyph atlas, or a texture
+# the game owns, named by an opaque handle blit only passes through. This is
+# the boom half of that contract. It mirrors the atlas pages into boom
+# textures, copies the list into the frame's arena once (pass_list), and draws
+# each command as a span of its indices (pass_draw_list) cut to its clip.
 #
-# THE HANDLE OF A BOOM TEXTURE IS ITS ADDRESS. blit_texture(?tex) is what a
-# blit Image carries (blit.draw.whole or blit.draw.region take it), and a render
-# target's picture is blit_texture(render_target_texture(?target)). The texture
-# must stay where it is and alive until the pass that draws the frame ends,
-# exactly as for a sprite. A handle is never 0, which blit reserves for its
-# atlas.
+# A HANDLE NAMES A BOOM TEXTURE AND HOW IT IS SAMPLED. blit_texture(?tex,
+# filter) is what blit.core.draw.image and blit.widgets.image take, and a
+# render target's picture is blit_texture(render_target_texture(?target),
+# filter). The handle is the texture's address with the filter in its low bit,
+# which a Texture's alignment leaves free. The texture must stay where it is
+# and alive until the pass that draws the frame ends, exactly as for a sprite.
 #
 # NOTHING IS ALLOCATED PER FRAME. The vertices and indices are blit's own
-# buffers, copied into the frame's arena the renderer already reuses, and a run
-# is read field for field. Host memory is touched only when blit opens an atlas
-# page (one boom texture, once), and GPU uploads only when blit wrote glyphs:
-# the dirty rows of a page, whole rows so the upload reads blit's pixels in
-# place. A page blit evicts and reuses comes back wholly dirty and is uploaded
-# again in full.
+# buffers, copied into the frame's arena the renderer already reuses, and a
+# command is read field for field. Host memory is touched only when blit opens
+# an atlas page (one boom texture, once), and GPU uploads only when blit wrote
+# glyphs: the dirty rows of a page, whole rows so the upload reads blit's
+# pixels in place. A page blit evicts and reuses comes back wholly dirty and is
+# uploaded again in full.
 #
-# EACH RUN IS SCISSORED. blit drops a shape wholly outside its clip on the CPU
-# and leaves the rest whole, so a run carries the clip it was drawn under, in
-# screen pixels. That clip becomes the pass clip (pass_set_clip) for the run,
-# intersected with any clip the game set on the pass. boom's overlay pass and
-# its cursor are both in framebuffer pixels, so blit's screen pixels are the
-# framebuffer's on a HiDPI window too, and the pass clip maps them through the
-# pass's region, rounding each edge to the nearest pixel. A frame whose draw
-# list could not grow (blit.context.ok is 0) can end a run on a partial
-# triangle, and only its whole triangles are drawn.
+# EACH COMMAND IS SCISSORED. blit drops a shape wholly outside its clip on the
+# CPU and leaves the rest whole, so a command carries the clip it was drawn
+# under, in device pixels. That clip becomes the pass clip (pass_set_clip) for
+# the command, intersected with any clip the game set on the pass. boom's
+# overlay pass and its cursor are both in framebuffer pixels, so blit's device
+# pixels are the framebuffer's on a HiDPI window too, and the pass clip maps
+# them through the pass's region, rounding each edge to the nearest pixel. A
+# command is drawn as whole triangles only, so a frame whose list could not
+# grow never hands the pass a torn one.
 #
 # COLOURS AND TEXELS ARE PREMULTIPLIED, and blended ONE, ONE_MINUS_SRC_ALPHA.
-# blit's atlas is premultiplied. A boom texture is straight, so a blit image of
-# one is premultiplied as it is sampled. Leave blit's set_srgb off: the program
-# decodes a draw list's authored colours on a surface that encodes sRGB, and
-# does it on the colour divided by its alpha, so an antialiased edge keeps the
-# colour of the shape it feathers.
-#
-# A CONSUMER SPAN CALLS BACK INTO THE GAME. blit.context.custom places a span
-# that holds no geometry, only an id, a value and a rect in paint order. When
-# blit_draw reaches one it sets the span's scissor and calls the handler set by
-# blit_renderer_on_span with the pass, so the game draws whatever it likes there
-# with boom's own pass calls, cut to the span's clip and painted over by
-# anything blit draws after it. The pass's 2D shader, material, user block,
-# region and clip are put back afterwards. Without a handler a span draws
-# nothing, and a run of a kind this does not know is skipped.
+# blit's vertex colours and atlas are premultiplied. A boom texture is
+# straight, so a blit image of one is premultiplied as it is sampled. blit
+# authors its colours for display, so the program decodes them on a surface
+# that encodes sRGB, on the colour divided by its alpha, so an antialiased edge
+# keeps the colour of the shape it feathers.
 #
 # ANY PASS WILL DO. blit's positions are pixels, so an overlay pass places the
 # UI in window pixels, and one aimed at a RenderTarget draws the UI into a
 # picture. A game draws its 3D passes, then this, then more passes if it likes:
-# nothing here assumes blit is the last thing on screen.
+# nothing here assumes blit is the last thing on screen. A game that wants its
+# own drawing inside blit's paint order renders it to a RenderTarget and shows
+# that as a blit image, in a blit.widgets canvas when it takes input.
 #
-# LIFETIME. One BlitRenderer per blit context, created against the renderer's
+# LIFETIME. One BlitRenderer per blit ui, created against the renderer's
 # Device and deleted before renderer_dnit, which refuses while one lives (it is
-# counted in Live.uis). The context must outlive it. Like a texture, it must stay
+# counted in Live.uis). The ui must outlive it. Like a texture, it must stay
 # where it is while a pass that drew it is open.
 
-use batlas: blit.atlas;
-use bctx:   blit.context;
-use bdraw:  blit.draw;
+use batlas: blit.core.atlas;
+use bexp:   blit.core.expand;
+use bgeom:  blit.core.geom;
+use btess:  blit.core.tess;
+use bui:    blit.core.ui;
 use boom.graphics.device.Device;
 use boom.graphics.error.Error;
 use boom.graphics.error.Stage;
@@ -82,6 +77,7 @@ use boom.graphics.texture.Texture;
 use boom.graphics.texture.texture_owned;
 use boom.graphics.texture.texture_release_owned;
 use boom.graphics.texture.texture_upload_region;
+use boom.graphics.vertex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -93,43 +89,29 @@ use std.types.size.usize;
 # atlas pages mirrored at most, blit's own page limit
 pub val BLIT_PAGES: usize = 16;
 
-# a consumer span blit placed, as the game's handler receives it
-# ---
-# id:   the id the game passed to blit.context.custom
-# data: the value it passed with it
-# x0:   rect left in screen pixels, the pass's own units
-# y0:   rect top, y down
-# x1:   rect right
-# y1:   rect bottom
-pub rec BlitSpan {
-    id:   u64;
-    data: u64;
-    x0:   f32;
-    y0:   f32;
-    x1:   f32;
-    y1:   f32;
+# the handle bit that asks for linear filtering
+val HANDLE_LINEAR: u64 = 1;
+
+$if ($align_of(Texture) < 2) {
+    $error("a blit handle keeps its filter in a Texture address's low bit");
 }
 
-# a blit context's atlas mirrored on the GPU, and the means to draw its frames
+# a blit ui's atlas mirrored on the GPU, and the means to draw its frames
 # ---
-# d:         device the pages are created against
-# ui:        the blit context this draws, which must outlive it
-# pages:     the atlas pages as boom textures, `count` of them live
-# count:     pages mirrored so far
-# span:      the game's consumer-span handler, nil to draw spans as nothing
-# span_user: the pointer handed back to span
-# valid:     whether the renderer is live, cleared by blit_renderer_delete
+# d:     device the pages are created against
+# ui:    the blit ui this draws, which must outlive it
+# pages: the atlas pages as boom textures, `count` of them live
+# count: pages mirrored so far
+# valid: whether the renderer is live, cleared by blit_renderer_delete
 pub rec BlitRenderer {
-    d:         *Device;
-    ui:        *bctx.Context;
-    pages:     [16]Texture;
-    count:     usize;
-    span:      fun(ptr, *Pass, BlitSpan);
-    span_user: ptr;
-    valid:     bool;
+    d:     *Device;
+    ui:    *bui.Ui;
+    pages: [16]Texture;
+    count: usize;
+    valid: bool;
 }
 
-# what one run binds, and how many of its indices draw
+# what one command binds, and how many of its indices draw
 # ---
 # texture: the texture its uvs address
 # filter:  how that texture is sampled
@@ -142,40 +124,38 @@ rec Binding {
     count:   usize;
 }
 
-# what blit_draw does with one run
-# ---
-# skip: nothing, for a run that draws nothing or a kind this does not know
-# draw: draw the run's indices with this binding
-# span: call the game's handler for this span
-tag Step: u8 {
-    skip;
-    draw: Binding;
-    span: BlitSpan;
-}
-
-# The handle a blit Image carries for a boom texture.
+# The handle blit carries for a boom texture, sampled with a filter.
 #
-# A render target's colour is blit_texture(render_target_texture(?target)).
+# A render target's colour is blit_texture(render_target_texture(?target), filter).
 # ---
-# t:   the texture, which must stay where it is and alive while blit draws it
-# ret: the handle to pass to blit.draw.whole or blit.draw.region
-pub fun blit_texture(t: *Texture) u64 {
-    ret t:~u64;
+# t:      the texture, which must stay where it is and alive while blit draws it
+# filter: how the texture is sampled where blit draws it
+# ret:    the handle to pass to blit.core.draw.image or blit.widgets.image
+pub fun blit_texture(t: *Texture, filter: TextureFilter) u64 {
+    var h: u64 = t:~u64;
+    if (sel filter.linear) { h = h | HANDLE_LINEAR; }
+    ret h;
 }
 
 # the texture a handle names
-fun handle_texture(tex: u64) *Texture {
-    ret tex:~*Texture;
+fun handle_texture(h: u64) *Texture {
+    ret (h & ~HANDLE_LINEAR):~*Texture;
 }
 
-# Create a renderer for a blit context.
+# the filter a handle asks for
+fun handle_filter(h: u64) TextureFilter {
+    if ((h & HANDLE_LINEAR) != 0) { ret TextureFilter.linear{}; }
+    ret TextureFilter.nearest{};
+}
+
+# Create a renderer for a blit ui.
 #
 # No texture is made yet: the atlas pages are mirrored by the first upload.
 # ---
 # d:   the renderer's device
-# ui:  the blit context to draw, initialised, which must outlive the renderer
+# ui:  the blit ui to draw, initialised, which must outlive the renderer
 # ret: the renderer, or uninitialized before the device is ready
-pub fun blit_renderer(d: *Device, ui: *bctx.Context) res[BlitRenderer, Error] {
+pub fun blit_renderer(d: *Device, ui: *bui.Ui) res[BlitRenderer, Error] {
     var br: BlitRenderer;
     br.valid = false;
     if (!d.ready || ui == nil) {
@@ -184,8 +164,6 @@ pub fun blit_renderer(d: *Device, ui: *bctx.Context) res[BlitRenderer, Error] {
     br.d          = d;
     br.ui         = ui;
     br.count      = 0;
-    br.span       = nil;
-    br.span_user  = nil;
     br.valid      = true;
     d.vk.live.uis = d.vk.live.uis + 1;
     ret res[BlitRenderer, Error].ok{br};
@@ -211,32 +189,18 @@ pub fun blit_renderer_pages(br: *BlitRenderer) usize {
     ret br.count;
 }
 
-# Call back into the game for blit's consumer spans.
-#
-# blit_draw calls f(user, pass, span) at each span in paint order, with the
-# pass cut to the span's clip. f draws with boom's own pass calls; what it sets
-# on the pass (2D shader, material, user block, region, clip) is put back after.
-# ---
-# br:   the renderer
-# f:    the handler, or nil to draw spans as nothing
-# user: handed back to f untouched
-pub fun blit_renderer_on_span(br: *BlitRenderer, f: fun(ptr, *Pass, BlitSpan), user: ptr) {
-    br.span      = f;
-    br.span_user = user;
-}
-
 # Bring the mirrored atlas up to date with what blit has rasterised.
 #
 # A page blit opened becomes a texture, and a page blit wrote to has its dirty
 # rows uploaded and is marked clean. An upload stalls on the queue, so a game
-# that can calls this after blit.context.end and before renderer_begin_frame;
+# that can calls this after blit.core.end and before renderer_begin_frame;
 # blit_draw calls it too, so a game that does not still draws a current atlas.
 # ---
 # br:  the renderer
 # ret: ok, or the first page that could not be made or written
 pub fun blit_upload(br: *BlitRenderer) err[Error] {
     if (!br.valid) { ret err[Error].err{Error.uninitialized{Stage.upload{}}}; }
-    val at:   *batlas.Atlas = bctx.atlas_of(br.ui);
+    val at:   *batlas.Atlas = ?br.ui.text.atlas;
     val side: usize         = batlas.PAGE_SIDE;
     var n:    usize         = batlas.page_count(at);
     if (n > BLIT_PAGES) { n = BLIT_PAGES; }
@@ -266,48 +230,33 @@ pub fun blit_upload(br: *BlitRenderer) err[Error] {
     ret err[Error].ok{};
 }
 
-# what a triangle run binds, none when it draws nothing or names a page not mirrored
-fun run_binding(br: *BlitRenderer, run: bctx.Run) opt[Binding] {
-    val count: usize = run.count - run.count % 3;
+# what a command binds, none when it draws nothing or names a page not mirrored
+fun cmd_binding(br: *BlitRenderer, c: bexp.Cmd) opt[Binding] {
+    val count: usize = c.count::usize - c.count::usize % 3;
     if (count == 0) { ret opt[Binding].none{}; }
-    if (run.tex == bdraw.ATLAS) {
-        if (run.page::usize >= br.count) { ret opt[Binding].none{}; }
+    if (sel c.tex.atlas) {
+        if (c.tex.atlas::usize >= br.count) { ret opt[Binding].none{}; }
         ret opt[Binding].some{Binding{
-            texture: ?br.pages[run.page],
+            texture: ?br.pages[c.tex.atlas],
             filter:  TextureFilter.nearest{},
             alpha:   TexelAlpha.premultiplied{},
             count:   count,
         }};
     }
-    var filter: TextureFilter = TextureFilter.nearest{};
-    if (run.filter == bdraw.FILTER_LINEAR) { filter = TextureFilter.linear{}; }
     ret opt[Binding].some{Binding{
-        texture: handle_texture(run.tex),
-        filter:  filter,
+        texture: handle_texture(c.tex.image),
+        filter:  handle_filter(c.tex.image),
         alpha:   TexelAlpha.straight{},
         count:   count,
     }};
 }
 
-# what blit_draw does with a run, by its kind
-fun run_step(br: *BlitRenderer, run: bctx.Run) Step {
-    if (run.kind == bctx.RUN_TRIANGLES) {
-        val b: opt[Binding] = run_binding(br, run);
-        if (sel b.some) { ret Step.draw{b.some}; }
-        ret Step.skip{};
-    }
-    if (run.kind == bctx.RUN_CUSTOM) {
-        ret Step.span{BlitSpan{id: run.id, data: run.data, x0: run.x0, y0: run.y0, x1: run.x1, y1: run.y1}};
-    }
-    ret Step.skip{};
-}
-
-# a run's scissor as a pass clip, cut to the clip the game set on the pass
-fun run_clip(run: bctx.Run, outer: opt[Rect]) Rect {
-    var x0: f32 = run.clip_x0;
-    var y0: f32 = run.clip_y0;
-    var x1: f32 = run.clip_x1;
-    var y1: f32 = run.clip_y1;
+# a command's clip as a pass clip, cut to the clip the game set on the pass
+fun cmd_clip(clip: bgeom.Rect, outer: opt[Rect]) Rect {
+    var x0: f32 = clip.x;
+    var y0: f32 = clip.y;
+    var x1: f32 = clip.x + clip.w;
+    var y1: f32 = clip.y + clip.h;
     if (sel outer.some) {
         val o: Rect = outer.some;
         if (o.x > x0)       { x0 = o.x; }
@@ -320,43 +269,35 @@ fun run_clip(run: bctx.Run, outer: opt[Rect]) Rect {
     ret rect(x0, y0, x1 - x0, y1 - y0);
 }
 
-# Draw the blit context's finished frame into a pass.
+# Draw the blit ui's finished frame into a pass.
 #
-# Call after blit.context.end. The atlas is brought up to date first, the list
-# is copied into the frame once, and every run is then drawn in blit's paint
-# order under its own scissor: a triangle run as a span of the list's indices,
-# a consumer span through the handler (blit_renderer_on_span). The pass is left
+# Call after blit.core.end. The atlas is brought up to date first, the list is
+# copied into the frame once, and every command is then drawn in blit's paint
+# order under its own clip as a span of the list's indices. The pass is left
 # as it was found.
 # ---
 # br:  the renderer
 # p:   the open pass to draw into
-# ret: ok, or the upload that failed; the runs whose textures exist are drawn either way
+# ret: ok, or the upload that failed; the commands whose textures exist are drawn either way
 pub fun blit_draw(br: *BlitRenderer, p: *Pass) err[Error] {
     val up: err[Error] = blit_upload(br);
     if (!br.valid) { ret up; }
-    var saved: PassState   = pass_state(p);
-    val list:  opt[List2D] = pass_list(p, bctx.draw_verts(br.ui)::ptr, bctx.draw_count(br.ui),
-        bctx.draw_indices(br.ui), bctx.index_count(br.ui));
-    var l: List2D;
-    if (sel list.some) { l = list.some; }
-    val n: usize = bctx.run_count(br.ui);
-    var i: usize = 0;
+    val ex:    *bexp.Expander = bui.triangles(br.ui);
+    var saved: PassState      = pass_state(p);
+    val list:  opt[List2D]    = pass_list(p, bexp.verts(ex)::ptr, bexp.vert_count(ex),
+        bexp.indices(ex), bexp.index_count(ex));
+    if (!sel list.some) { ret up; }
+    var l:    List2D    = list.some;
+    val cmds: *bexp.Cmd = bexp.cmds(ex);
+    val n:    usize     = bexp.cmd_count(ex);
+    var i:    usize     = 0;
     for (i < n) {
-        val run:  bctx.Run = bctx.run_at(br.ui, i);
-        val step: Step     = run_step(br, run);
-        if (sel step.draw) {
-            if (sel list.some) {
-                pass_set_clip(p, opt[Rect].some{run_clip(run, saved.clip)});
-                pass_draw_list(p, ?l, run.start, step.draw.count, opt[*Texture].some{step.draw.texture},
-                    step.draw.filter, ColorSpace.srgb{}, step.draw.alpha);
-            }
-        }
-        or (sel step.span) {
-            if (br.span != nil) {
-                pass_set_clip(p, opt[Rect].some{run_clip(run, saved.clip)});
-                br.span(br.span_user, p, step.span);
-                pass_restore(p, ?saved);
-            }
+        val c: bexp.Cmd     = cmds[i];
+        val b: opt[Binding] = cmd_binding(br, c);
+        if (sel b.some) {
+            pass_set_clip(p, opt[Rect].some{cmd_clip(c.clip, saved.clip)});
+            pass_draw_list(p, ?l, c.start::usize, b.some.count, opt[*Texture].some{b.some.texture},
+                b.some.filter, ColorSpace.srgb{}, b.some.alpha);
         }
         i = i + 1;
     }
@@ -365,114 +306,83 @@ pub fun blit_draw(br: *BlitRenderer, p: *Pass) err[Error] {
 }
 
 test vert__matches_the_ui_layout {
-    # pass_list reads eight f32 at a 32-byte stride
-    if ($size_of(bdraw.Vert) != 32)      { ret 1; }
-    if ($offset_of(bdraw.Vert, u) != 8)  { ret 2; }
-    if ($offset_of(bdraw.Vert, r) != 16) { ret 3; }
+    # pass_list reads two f32, two unorm16 and four unorm8 at a 16-byte stride
+    if ($size_of(btess.Vert) != 16)      { ret 1; }
+    if ($offset_of(btess.Vert, uv) != 8) { ret 2; }
+    if ($offset_of(btess.Vert, c) != 12) { ret 3; }
     if (BLIT_PAGES != batlas.PAGE_MAX)   { ret 4; }
     ret 0;
 }
 
-test run_binding__atlas_images_and_clipped_runs {
+test blit_texture__carries_the_texture_and_its_filter {
+    var tex:  Texture;
+    val near: u64 = blit_texture(?tex, TextureFilter.nearest{});
+    val lin:  u64 = blit_texture(?tex, TextureFilter.linear{});
+    if (near == lin)                  { ret 1; }
+    if (handle_texture(near) != ?tex) { ret 2; }
+    if (handle_texture(lin) != ?tex)  { ret 3; }
+    val fn: TextureFilter = handle_filter(near);
+    val fl: TextureFilter = handle_filter(lin);
+    if (!sel fn.nearest) { ret 4; }
+    if (!sel fl.linear)  { ret 5; }
+    ret 0;
+}
+
+test cmd_binding__atlas_images_and_clipped_commands {
     var br: BlitRenderer;
     br.count = 2;
     var tex: Texture;
 
-    # an atlas run binds its mirrored page, nearest, its texels premultiplied
-    var atlas_run: bctx.Run;
-    atlas_run.kind  = bctx.RUN_TRIANGLES;
-    atlas_run.tex   = bdraw.ATLAS;
-    atlas_run.page  = 1;
-    atlas_run.count = 12;
-    val a: opt[Binding] = run_binding(?br, atlas_run);
+    # an atlas command binds its mirrored page, nearest, its texels premultiplied
+    var atlas_cmd: bexp.Cmd;
+    atlas_cmd.tex   = bexp.Tex.atlas{1};
+    atlas_cmd.count = 12;
+    val a: opt[Binding] = cmd_binding(?br, atlas_cmd);
     if (!sel a.some)                                          { ret 1; }
     if (a.some.texture != ?br.pages[1] || a.some.count != 12) { ret 2; }
     if (!sel a.some.filter.nearest)                           { ret 3; }
-    if (!sel a.some.alpha.premultiplied)                      { ret 12; }
+    if (!sel a.some.alpha.premultiplied)                      { ret 4; }
 
     # a page not mirrored yet draws nothing rather than the wrong page
-    var late: bctx.Run = atlas_run;
-    late.page = 2;
-    val l: opt[Binding] = run_binding(?br, late);
-    if (!sel l.none) { ret 4; }
+    var late: bexp.Cmd = atlas_cmd;
+    late.tex = bexp.Tex.atlas{2};
+    val l: opt[Binding] = cmd_binding(?br, late);
+    if (!sel l.none) { ret 5; }
 
-    # a game texture binds through its handle, with the filter blit asked for,
+    # a game texture binds through its handle, with the filter it carries,
     # and its straight texels are premultiplied as they are sampled
-    var img: bctx.Run = atlas_run;
-    img.tex    = blit_texture(?tex);
-    img.page   = 0;
-    img.filter = bdraw.FILTER_LINEAR;
-    val t: opt[Binding] = run_binding(?br, img);
-    if (!sel t.some)                       { ret 5; }
-    if (t.some.texture != ?tex)            { ret 6; }
-    if (!sel t.some.filter.linear)         { ret 7; }
-    if (!sel t.some.alpha.straight)        { ret 13; }
-    if (blit_texture(?tex) == bdraw.ATLAS) { ret 8; }
+    var img: bexp.Cmd = atlas_cmd;
+    img.tex = bexp.Tex.image{blit_texture(?tex, TextureFilter.linear{})};
+    val t: opt[Binding] = cmd_binding(?br, img);
+    if (!sel t.some)                { ret 6; }
+    if (t.some.texture != ?tex)     { ret 7; }
+    if (!sel t.some.filter.linear)  { ret 8; }
+    if (!sel t.some.alpha.straight) { ret 9; }
 
-    # a run clipped away entirely draws nothing, and a partial triangle is cut
+    # a command with no indices draws nothing, and a partial triangle is cut
     # to whole triangles
-    var gone: bctx.Run = atlas_run;
-    gone.page  = 0;
+    var gone: bexp.Cmd = atlas_cmd;
+    gone.tex   = bexp.Tex.atlas{0};
     gone.count = 0;
-    val g: opt[Binding] = run_binding(?br, gone);
-    if (!sel g.none) { ret 9; }
-    var torn: bctx.Run = gone;
+    val g: opt[Binding] = cmd_binding(?br, gone);
+    if (!sel g.none) { ret 10; }
+    var torn: bexp.Cmd = gone;
     torn.count = 10;
-    val c: opt[Binding] = run_binding(?br, torn);
-    if (!sel c.some)       { ret 10; }
-    if (c.some.count != 9) { ret 11; }
+    val c: opt[Binding] = cmd_binding(?br, torn);
+    if (!sel c.some)       { ret 11; }
+    if (c.some.count != 9) { ret 12; }
     ret 0;
 }
 
-test run_step__draws_triangles_calls_spans_and_skips_the_rest {
-    var br: BlitRenderer;
-    br.count = 1;
-
-    var tri: bctx.Run;
-    tri.kind  = bctx.RUN_TRIANGLES;
-    tri.tex   = bdraw.ATLAS;
-    tri.page  = 0;
-    tri.count = 6;
-    val d: Step = run_step(?br, tri);
-    if (!sel d.draw)       { ret 1; }
-    if (d.draw.count != 6) { ret 1; }
-
-    # a span carries what the game placed it with
-    var span: bctx.Run = tri;
-    span.kind  = bctx.RUN_CUSTOM;
-    span.count = 0;
-    span.id    = 7;
-    span.data  = 42;
-    span.x0    = 1.0;
-    span.y0    = 2.0;
-    span.x1    = 3.0;
-    span.y1    = 4.0;
-    val s: Step = run_step(?br, span);
-    if (!sel s.span)                          { ret 2; }
-    if (s.span.id != 7 || s.span.data != 42)  { ret 3; }
-    if (s.span.x0 != 1.0 || s.span.y1 != 4.0) { ret 4; }
-
-    # a kind blit adds later is skipped, not drawn as triangles
-    var later: bctx.Run = tri;
-    later.kind = 99;
-    val k: Step = run_step(?br, later);
-    if (!sel k.skip) { ret 5; }
-    ret 0;
-}
-
-test run_clip__is_the_run_scissor_inside_the_pass_clip {
-    var run: bctx.Run;
-    run.clip_x0 = 10.0;
-    run.clip_y0 = 20.0;
-    run.clip_x1 = 110.0;
-    run.clip_y1 = 70.0;
-    val own: Rect = run_clip(run, opt[Rect].none{});
+test cmd_clip__is_the_command_clip_inside_the_pass_clip {
+    val clip: bgeom.Rect = bgeom.Rect{x: 10.0, y: 20.0, w: 100.0, h: 50.0};
+    val own:  Rect       = cmd_clip(clip, opt[Rect].none{});
     if (own.x != 10.0 || own.y != 20.0 || own.w != 100.0 || own.h != 50.0) { ret 1; }
 
     # a clip the game set on the pass narrows it, and one apart from it leaves nothing
-    val cut: Rect = run_clip(run, opt[Rect].some{rect(50.0, 0.0, 200.0, 40.0)});
+    val cut: Rect = cmd_clip(clip, opt[Rect].some{rect(50.0, 0.0, 200.0, 40.0)});
     if (cut.x != 50.0 || cut.y != 20.0 || cut.w != 60.0 || cut.h != 20.0) { ret 2; }
-    val apart: Rect = run_clip(run, opt[Rect].some{rect(500.0, 500.0, 10.0, 10.0)});
+    val apart: Rect = cmd_clip(clip, opt[Rect].some{rect(500.0, 500.0, 10.0, 10.0)});
     if (apart.w != 0.0 || apart.h != 0.0) { ret 3; }
     ret 0;
 }
