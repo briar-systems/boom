@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShaderError.usage`, carrying an `UnlicensedUsage`: the `Usage` a module was refused for, which `usage_name` names, and the `Feature` that allows it (#374).
 
 ### Changed
+- Breaking: boom moves to blit 0.16.0. blit's draw list records primitives and `BlitRenderer` draws the triangles blit's stock backend expands from them. A consumer moves its own blit pin with boom (#378).
+- An indexed list uploads through `vertex_format_list`, two f32, two normalized u16 and four normalized u8 at a 16-byte stride, the layout of blit's vertex. Sprites, tile fields and `pass_draw_triangles` keep the 32-byte float layout of `vertex_format_ui` (#378).
 - A vertex or fragment stage that uses a storage buffer or storage image not decorated `NonWritable` is refused with `ShaderError.usage` unless the device was created with that stage's feature. In a module of SPIR-V 1.4 or later the stage answers for the storage its own entry point lists in its interface, so storage only another stage of the module uses does not count. An older module does not say which storage a stage uses, so every storage variable in it counts. An app whose vertex or fragment stage writes storage asks for the feature in `Requirements.features` or `Requirements.wanted`. Storage a stage only reads, and a compute stage, are unaffected (#374).
 - `shader_module` takes the `ShaderStage` the module is created for (#374).
 - `VERTEX_ENTRY`, `FRAGMENT_ENTRY` and `COMPUTE_ENTRY` are defined in `boom.graphics.spirvread`, where the module check reads them. `boom.graphics` forwards them as before (#374).
