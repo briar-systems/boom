@@ -53,7 +53,7 @@
 # where it is while a pass that drew it is open.
 
 use batlas: blit.core.atlas;
-use bdraw:  blit.core.draw;
+use bexp:   blit.core.expand;
 use bgeom:  blit.core.geom;
 use btess:  blit.core.tess;
 use bui:    blit.core.ui;
@@ -231,7 +231,7 @@ pub fun blit_upload(br: *BlitRenderer) err[Error] {
 }
 
 # what a command binds, none when it draws nothing or names a page not mirrored
-fun cmd_binding(br: *BlitRenderer, c: bdraw.Cmd) opt[Binding] {
+fun cmd_binding(br: *BlitRenderer, c: bexp.Cmd) opt[Binding] {
     val count: usize = c.count::usize - c.count::usize % 3;
     if (count == 0) { ret opt[Binding].none{}; }
     if (sel c.tex.atlas) {
@@ -282,17 +282,17 @@ fun cmd_clip(clip: bgeom.Rect, outer: opt[Rect]) Rect {
 pub fun blit_draw(br: *BlitRenderer, p: *Pass) err[Error] {
     val up: err[Error] = blit_upload(br);
     if (!br.valid) { ret up; }
-    val dl:    *bdraw.List = ?br.ui.dl;
-    var saved: PassState   = pass_state(p);
-    val list:  opt[List2D] = pass_list(p, bdraw.verts(dl)::ptr, bdraw.vert_count(dl),
-        bdraw.indices(dl), bdraw.index_count(dl));
+    val ex:    *bexp.Expander = bui.triangles(br.ui);
+    var saved: PassState      = pass_state(p);
+    val list:  opt[List2D]    = pass_list(p, bexp.verts(ex)::ptr, bexp.vert_count(ex),
+        bexp.indices(ex), bexp.index_count(ex));
     if (!sel list.some) { ret up; }
-    var l:    List2D     = list.some;
-    val cmds: *bdraw.Cmd = bdraw.cmds(dl);
-    val n:    usize      = bdraw.cmd_count(dl);
-    var i:    usize      = 0;
+    var l:    List2D    = list.some;
+    val cmds: *bexp.Cmd = bexp.cmds(ex);
+    val n:    usize     = bexp.cmd_count(ex);
+    var i:    usize     = 0;
     for (i < n) {
-        val c: bdraw.Cmd    = cmds[i];
+        val c: bexp.Cmd     = cmds[i];
         val b: opt[Binding] = cmd_binding(br, c);
         if (sel b.some) {
             pass_set_clip(p, opt[Rect].some{cmd_clip(c.clip, saved.clip)});
@@ -334,8 +334,8 @@ test cmd_binding__atlas_images_and_clipped_commands {
     var tex: Texture;
 
     # an atlas command binds its mirrored page, nearest, its texels premultiplied
-    var atlas_cmd: bdraw.Cmd;
-    atlas_cmd.tex   = bdraw.Tex.atlas{1};
+    var atlas_cmd: bexp.Cmd;
+    atlas_cmd.tex   = bexp.Tex.atlas{1};
     atlas_cmd.count = 12;
     val a: opt[Binding] = cmd_binding(?br, atlas_cmd);
     if (!sel a.some)                                          { ret 1; }
@@ -344,15 +344,15 @@ test cmd_binding__atlas_images_and_clipped_commands {
     if (!sel a.some.alpha.premultiplied)                      { ret 4; }
 
     # a page not mirrored yet draws nothing rather than the wrong page
-    var late: bdraw.Cmd = atlas_cmd;
-    late.tex = bdraw.Tex.atlas{2};
+    var late: bexp.Cmd = atlas_cmd;
+    late.tex = bexp.Tex.atlas{2};
     val l: opt[Binding] = cmd_binding(?br, late);
     if (!sel l.none) { ret 5; }
 
     # a game texture binds through its handle, with the filter it carries,
     # and its straight texels are premultiplied as they are sampled
-    var img: bdraw.Cmd = atlas_cmd;
-    img.tex = bdraw.Tex.image{blit_texture(?tex, TextureFilter.linear{})};
+    var img: bexp.Cmd = atlas_cmd;
+    img.tex = bexp.Tex.image{blit_texture(?tex, TextureFilter.linear{})};
     val t: opt[Binding] = cmd_binding(?br, img);
     if (!sel t.some)                { ret 6; }
     if (t.some.texture != ?tex)     { ret 7; }
@@ -361,12 +361,12 @@ test cmd_binding__atlas_images_and_clipped_commands {
 
     # a command with no indices draws nothing, and a partial triangle is cut
     # to whole triangles
-    var gone: bdraw.Cmd = atlas_cmd;
-    gone.tex   = bdraw.Tex.atlas{0};
+    var gone: bexp.Cmd = atlas_cmd;
+    gone.tex   = bexp.Tex.atlas{0};
     gone.count = 0;
     val g: opt[Binding] = cmd_binding(?br, gone);
     if (!sel g.none) { ret 10; }
-    var torn: bdraw.Cmd = gone;
+    var torn: bexp.Cmd = gone;
     torn.count = 10;
     val c: opt[Binding] = cmd_binding(?br, torn);
     if (!sel c.some)       { ret 11; }
