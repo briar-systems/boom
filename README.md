@@ -628,7 +628,7 @@ anything else its own source imports directly, under the project id:
 ```toml
 [dep.boom]
 git = "https://github.com/briar-systems/boom"
-version = "^0.55.0"
+version = "^0.56.0"
 ```
 
 `mach dep add . boom --git https://github.com/briar-systems/boom` writes that
