@@ -625,13 +625,12 @@ pub fun compute_with(c: *Compute, d: *Device, spv: *u8, len: usize, o: ComputeOp
     sized.pNext                = nil;
     sized.requiredSubgroupSize = o.subgroup_size;
     var ci: vk.ComputePipelineCreateInfo;
-    ci.sType       = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    ci.pNext       = nil;
-    ci.flags       = 0;
-    ci.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    ci.stage.pNext = nil;
-    ci.stage.flags = stage_flags(o);
-    if (o.subgroup_size != 0) { ci.stage.pNext = (?sized)::ptr; }
+    ci.sType                     = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    ci.pNext                     = nil;
+    ci.flags                     = 0;
+    ci.stage.sType               = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.pNext               = nil;
+    ci.stage.flags               = stage_flags(o);
     ci.stage.stage               = vk.SHADER_STAGE_COMPUTE_BIT::i32;
     ci.stage.module              = module;
     ci.stage.pName               = COMPUTE_ENTRY::*u8;
@@ -639,6 +638,7 @@ pub fun compute_with(c: *Compute, d: *Device, spv: *u8, len: usize, o: ComputeOp
     ci.layout                    = c.layout;
     ci.basePipelineHandle        = nil;
     ci.basePipelineIndex         = -1;
+    if (o.subgroup_size != 0) { ci.stage.pNext = (?sized)::ptr; }
     val rc: i32 = vk.vkCreateComputePipelines(v.device, nil, 1, ?ci, nil, ?c.pipeline);
     vk.vkDestroyShaderModule(v.device, module, nil);
     if (rc != vk.SUCCESS) {
