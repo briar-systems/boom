@@ -32,15 +32,18 @@
 # sits in the same table so a module is checked against one list. Nothing is on
 # because a device happens to offer it.
 #
-# WHAT A FEATURE LICENSES is what a module may do once it is on, and there are
-# two kinds, held side by side in Licenses. A capability is declared: the module
-# names it with OpCapability, and module_unlicensed looks each one up. A Usage
-# is something Vulkan asks a feature for that no capability names, so it is read
-# from the module instead: a vertex or fragment stage using storage it may
-# write, which vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics
-# allow. Every entry licenses at least one of either, and a feature that
-# licenses only a usage is offered, asked for, enabled and reported unmet as
-# any other is.
+# WHAT A FEATURE LICENSES is what a module or a pipeline may do once it is on,
+# and there are three kinds, held side by side in Licenses. A capability is
+# declared: the module names it with OpCapability, and module_unlicensed looks
+# each one up. A Usage is something Vulkan asks a feature for that no
+# capability names, so it is read from the module instead: a vertex or fragment
+# stage using storage it may write, which vertexPipelineStoresAndAtomics and
+# fragmentStoresAndAtomics allow. A StageOption is not in the module at all: it
+# is what an app asks of a pipeline stage when it builds one, such as full
+# subgroups, which computeFullSubgroups allows, and option_unlicensed looks it
+# up. Every entry licenses at least one of the three, and a feature that
+# licenses only a usage or an option is offered, asked for, enabled and
+# reported unmet as any other is.
 #
 # ADDING A FEATURE is a case in Feature and its arm in feature_spec. A field of
 # a block already here is that and nothing else. A block not yet here is a case
@@ -55,6 +58,10 @@
 #                                   "VK_KHR_ray_query" and the struct's sType
 #   property bits (subgroup vote):  a properties Block, the field's offset and
 #                                   the bits as mask
+#
+# ADDING A STAGE OPTION is a case in StageOption and its arm in
+# stage_option_name, the option in place of a capability in the licenses of
+# the feature that allows it, and the check of the stage that takes it.
 #
 # ADDING A USAGE is a case in Usage, its arm in usage_name and in makes, which
 # reads a module for it, and the Usage in place of a capability in the licenses
@@ -178,6 +185,12 @@ pub val API_VERSION_1_3: u32 = 0x00403000;
 #                                                   StorageImageReadWithoutFormat and
 #                                                   StorageImageWriteWithoutFormat. Implied, never
 #                                                   asked for
+# subgroup_size_control:                            subgroupSizeControl, core and optional in 1.3, so
+#                                                   a compute stage may require a subgroup size,
+#                                                   StageOption.subgroup_size
+# compute_full_subgroups:                           computeFullSubgroups, core and optional in 1.3,
+#                                                   so a compute stage may require full subgroups,
+#                                                   StageOption.full_subgroups
 pub tag Feature: u8 {
     core_1_0;
     shader_int64;
@@ -231,6 +244,8 @@ pub tag Feature: u8 {
     vulkan_memory_model;
     vulkan_memory_model_device_scope;
     core_1_3;
+    subgroup_size_control;
+    compute_full_subgroups;
 }
 
 # a set of features, one bit per Feature case
@@ -242,17 +257,22 @@ pub rec FeatureSet {
 
 # one Vulkan struct features are read from and written to
 # ---
-# none:         no struct; a feature here is offered by the API version alone
-# features_1_0: VkPhysicalDeviceFeatures
-# features_1_1: VkPhysicalDeviceVulkan11Features
-# features_1_2: VkPhysicalDeviceVulkan12Features
-# subgroup:     VkPhysicalDeviceSubgroupProperties
+# none:          no struct; a feature here is offered by the API version alone
+# features_1_0:  VkPhysicalDeviceFeatures
+# features_1_1:  VkPhysicalDeviceVulkan11Features
+# features_1_2:  VkPhysicalDeviceVulkan12Features
+# features_1_3:  VkPhysicalDeviceVulkan13Features
+# subgroup:      VkPhysicalDeviceSubgroupProperties
+# subgroup_size: VkPhysicalDeviceSubgroupSizeControlProperties, the subgroup
+#                sizes a stage may require, read by blocks_subgroup_sizes
 pub tag Block: u8 {
     none;
     features_1_0;
     features_1_1;
     features_1_2;
+    features_1_3;
     subgroup;
+    subgroup_size;
 }
 
 # how a block is read and written
@@ -298,9 +318,18 @@ pub fun block_spec(b: Block) BlockSpec {
         ret BlockSpec{kind: BlockKind.features{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             size: $size_of(vk.PhysicalDeviceVulkan12Features), version: API_VERSION_1_2, extension: nil};
     }
+    or (sel b.features_1_3) {
+        ret BlockSpec{kind: BlockKind.features{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            size: $size_of(vk.PhysicalDeviceVulkan13Features), version: API_VERSION_1_3, extension: nil};
+    }
     or (sel b.subgroup) {
         ret BlockSpec{kind: BlockKind.properties{}, stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
             size: $size_of(vk.PhysicalDeviceSubgroupProperties), version: API_VERSION_1_1, extension: nil};
+    }
+    or (sel b.subgroup_size) {
+        ret BlockSpec{kind: BlockKind.properties{},
+            stype: vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+            size:  $size_of(vk.PhysicalDeviceSubgroupSizeControlProperties), version: API_VERSION_1_3, extension: nil};
     }
     or (sel b.features_1_1) {
         # the 1.1 features gathered in one struct, which 1.2 introduced
@@ -342,18 +371,32 @@ pub tag Usage: u8 {
     fragment_stores;
 }
 
+# Something an app asks of a pipeline stage when it builds one that Vulkan
+# asks a feature for, so it is checked against the device then rather than
+# read from a module.
+# ---
+# full_subgroups: a compute stage requires every subgroup to be full
+# subgroup_size:  a compute stage requires one subgroup size
+pub tag StageOption: u8 {
+    full_subgroups;
+    subgroup_size;
+}
+
 # the most capabilities one feature licenses
 pub val MAX_LICENSES: usize = 12;
 
 # what a feature licenses a module to do
 # ---
-# n:      how many capabilities
-# caps:   the first n, which a module may declare
-# usages: the usages a module may make, bit n the Usage case declared nth
+# n:       how many capabilities
+# caps:    the first n, which a module may declare
+# usages:  the usages a module may make, bit n the Usage case declared nth
+# options: the options a stage may be built with, bit n the StageOption case
+#          declared nth
 pub rec Licenses {
-    n:      usize;
-    caps:   [12]Capability;
-    usages: u32;
+    n:       usize;
+    caps:    [12]Capability;
+    usages:  u32;
+    options: u32;
 }
 
 # what one feature is
@@ -651,6 +694,16 @@ pub fun feature_spec(f: Feature) FeatureSpec {
         ret granted("Vulkan 1.3", API_VERSION_1_3, licenses(cap(55, "StorageImageReadWithoutFormat"),
             cap(56, "StorageImageWriteWithoutFormat")), "no eligible Vulkan device runs Vulkan 1.3");
     }
+    or (sel f.subgroup_size_control) {
+        ret boolean("subgroupSizeControl", Block.features_1_3{},
+            $offset_of(vk.PhysicalDeviceVulkan13Features, subgroupSizeControl), licenses(StageOption.subgroup_size{}),
+            "no eligible Vulkan device offers subgroupSizeControl, which this app requires");
+    }
+    or (sel f.compute_full_subgroups) {
+        ret boolean("computeFullSubgroups", Block.features_1_3{},
+            $offset_of(vk.PhysicalDeviceVulkan13Features, computeFullSubgroups), licenses(StageOption.full_subgroups{}),
+            "no eligible Vulkan device offers computeFullSubgroups, which this app requires");
+    }
 }
 
 # a VkBool32 field of a feature block, asked for
@@ -677,11 +730,12 @@ fun cap(id: u32, name: str) Capability {
     ret Capability{id: id, name: name};
 }
 
-# the capabilities and usages given, at most MAX_LICENSES capabilities
+# the capabilities, usages and options given, at most MAX_LICENSES capabilities
 fun licenses(va: ...) Licenses {
     var l: Licenses;
     $each c in va {
-        $if ($type_of(c) == Usage) { l.usages = l.usages | usage_bit(c); }
+        $if ($type_of(c) == Usage)       { l.usages = l.usages | usage_bit(c); }
+        $or ($type_of(c) == StageOption) { l.options = l.options | option_bit(c); }
         $or {
             l.caps[l.n] = c;
             l.n         = l.n + 1;
@@ -694,6 +748,14 @@ fun usage_bit(u: Usage) u32 {
     $each c in $cases(Usage) {
         $if (c.code >= 32) { $error("Licenses holds 32 usages"); }
         if (sel u.[c])     { ret 1::u32 << c.code::u32; }
+    }
+    ret 0;
+}
+
+fun option_bit(o: StageOption) u32 {
+    $each c in $cases(StageOption) {
+        $if (c.code >= 32) { $error("Licenses holds 32 options"); }
+        if (sel o.[c])     { ret 1::u32 << c.code::u32; }
     }
     ret 0;
 }
@@ -792,6 +854,31 @@ fun block_index(b: Block) usize {
         if (sel b.[c])    { ret c.code::usize; }
     }
     ret 0;
+}
+
+# the subgroup sizes a device admits for a stage that requires one
+# ---
+# min:                     minSubgroupSize
+# max:                     maxSubgroupSize, a multiple of every size the device
+#                          runs a subgroup at
+# max_workgroup_subgroups: maxComputeWorkgroupSubgroups, the most subgroups
+#                          one workgroup of a stage with a required size holds
+# stages:                  requiredSubgroupSizeStages, the shader stage bits
+#                          a required size may be given for
+pub rec SubgroupSizes {
+    min:                     u32;
+    max:                     u32;
+    max_workgroup_subgroups: u32;
+    stages:                  u32;
+}
+
+# The subgroup sizes read from a device, all zero where its subgroup_size block
+# was not read, below Vulkan 1.3.
+pub fun blocks_subgroup_sizes(q: *Blocks) SubgroupSizes {
+    if (!q.present[block_index(Block.subgroup_size{})]) { ret SubgroupSizes{}; }
+    val p: *vk.PhysicalDeviceSubgroupSizeControlProperties = block_data(q, Block.subgroup_size{});
+    ret SubgroupSizes{min: p.minSubgroupSize, max: p.maxSubgroupSize,
+        max_workgroup_subgroups: p.maxComputeWorkgroupSubgroups, stages: p.requiredSubgroupSizeStages};
 }
 
 # where a block's struct lies, for Vulkan to read or fill
@@ -1120,6 +1207,47 @@ fun licenses_capability(spec: FeatureSpec, c: u32) bool {
     ret false;
 }
 
+# A stage option an app asked for that the device was not created to allow.
+# ---
+# option:  what the app asked of the stage; stage_option_name says it
+# feature: the first feature in the table that would allow it, which an app
+#          asks for in Requirements
+pub rec UnlicensedOption {
+    option:  StageOption;
+    feature: opt[Feature];
+}
+
+# Whether a stage option is refused against a set: none when some feature in it
+# licenses the option, or the option and the feature that would.
+# ---
+# o:       what the app asked of the stage
+# enabled: what the device was created with
+# ret:     why it is refused, or none
+pub fun option_unlicensed(o: StageOption, enabled: FeatureSet) opt[UnlicensedOption] {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if (features_has(enabled, f) && (feature_spec(f).licenses.options & option_bit(o)) != 0) {
+            ret opt[UnlicensedOption].none{};
+        }
+    }
+    ret opt[UnlicensedOption].some{UnlicensedOption{option: o, feature: option_licensing(o)}};
+}
+
+# the first feature that licenses a stage option
+fun option_licensing(o: StageOption) opt[Feature] {
+    $each k in $cases(Feature) {
+        val f: Feature = Feature.[k]{};
+        if ((feature_spec(f).licenses.options & option_bit(o)) != 0) { ret opt[Feature].some{f}; }
+    }
+    ret opt[Feature].none{};
+}
+
+# what a stage option is, as a line refusing a pipeline says it
+pub fun stage_option_name(o: StageOption) str {
+    if (sel o.full_subgroups) { ret "full subgroups in a compute stage"; }
+    or (sel o.subgroup_size)  { ret "a required subgroup size in a compute stage"; }
+}
+
 # the SPIR-V name of a capability some feature licenses, or "an unnamed
 # capability" for one no feature boom knows does
 pub fun capability_name(c: u32) str {
@@ -1183,13 +1311,18 @@ test feature_spec__every_entry_fits_its_block {
         if (!(sel b.kind.none) && (f.offset + 4 > b.size || f.mask == 0)) { ret 3; }
         if (f.licenses.n > MAX_LICENSES)                                  { ret 4; }
         if (f.name == nil || f.unmet == nil)                              { ret 5; }
-        # a capability or a usage: an entry that licenses neither is on for nothing
-        if (f.licenses.n == 0 && f.licenses.usages == 0) { ret 6; }
+        # a capability, a usage or an option: an entry that licenses none is on for nothing
+        if (f.licenses.n == 0 && f.licenses.usages == 0 && f.licenses.options == 0) { ret 6; }
     }
     # a usage no entry licenses refuses every module that makes it
     $each c in $cases(Usage) {
         val by: opt[Feature] = usage_licensing(Usage.[c]{});
         if (sel by.none || usage_name(Usage.[c]{}) == nil) { ret 7; }
+    }
+    # and an option no entry licenses every stage that asks for it
+    $each c in $cases(StageOption) {
+        val by: opt[Feature] = option_licensing(StageOption.[c]{});
+        if (sel by.none || stage_option_name(StageOption.[c]{}) == nil) { ret 8; }
     }
     ret 0;
 }
@@ -1380,5 +1513,62 @@ test module_unlicensed__writable_storage_by_stage {
     # which is not the vertex stage's to answer for
     val apart: opt[Refusal] = module_unlicensed(?m[0], len, ShaderStage.vertex{}, core);
     if (sel apart.some) { ret 10; }
+    ret 0;
+}
+
+test features_offered__the_1_3_block_and_subgroup_sizes {
+    # below 1.3 neither block is read, so neither feature is offered
+    var q: Blocks;
+    blocks_query(?q, API_VERSION_1_2, nil, 0);
+    if (q.present[block_index(Block.features_1_3{})] || q.present[block_index(Block.subgroup_size{})]) { ret 1; }
+    val none: SubgroupSizes = blocks_subgroup_sizes(?q);
+    if (none.min != 0 || none.max != 0 || none.stages != 0) { ret 2; }
+    blocks_query(?q, API_VERSION_1_3, nil, 0);
+    val v13: *vk.PhysicalDeviceVulkan13Features = block_data(?q, Block.features_1_3{});
+    v13.subgroupSizeControl = 1;
+    val p: *vk.PhysicalDeviceSubgroupSizeControlProperties = block_data(?q, Block.subgroup_size{});
+    p.minSubgroupSize              = 8;
+    p.maxSubgroupSize              = 64;
+    p.maxComputeWorkgroupSubgroups = 32;
+    p.requiredSubgroupSizeStages   = vk.SHADER_STAGE_COMPUTE_BIT;
+    var s: FeatureSet = features_offered(?q, API_VERSION_1_3);
+    if (!features_has(s, Feature.subgroup_size_control{}) || features_has(s, Feature.compute_full_subgroups{})) {
+        ret 3;
+    }
+    v13.computeFullSubgroups = 1;
+    s                        = features_offered(?q, API_VERSION_1_3);
+    if (!features_has(s, Feature.compute_full_subgroups{})) { ret 4; }
+    val sizes: SubgroupSizes = blocks_subgroup_sizes(?q);
+    if (sizes.min != 8 || sizes.max != 64 || sizes.max_workgroup_subgroups != 32) { ret 5; }
+    if (sizes.stages != vk.SHADER_STAGE_COMPUTE_BIT)                              { ret 6; }
+    # asked for, one sets its own field of the 1.3 block and nothing else
+    var on:    Blocks;
+    var ex:    [8]str;
+    val asked: FeatureSet = features_with(features_none(), Feature.subgroup_size_control{});
+    if (features_enabling(asked, ?on, ?ex[0]) != 0) { ret 7; }
+    val set: *vk.PhysicalDeviceVulkan13Features = block_data(?on, Block.features_1_3{});
+    if (!on.present[block_index(Block.features_1_3{})])                                             { ret 8; }
+    if (set.sType != vk.STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)                         { ret 9; }
+    if (set.subgroupSizeControl != 1 || set.computeFullSubgroups != 0 || set.synchronization2 != 0) { ret 10; }
+    ret 0;
+}
+
+test option_unlicensed__each_option_against_the_device {
+    val core: FeatureSet = features_with(features_none(), Feature.core_1_0{});
+    # each option is refused until the device has its own feature, and names it
+    val full: opt[UnlicensedOption] = option_unlicensed(StageOption.full_subgroups{}, core);
+    if (sel full.none) { ret 1; }
+    val by: opt[Feature] = full.some.feature;
+    if (!(sel by.some && sel by.some.compute_full_subgroups)) { ret 2; }
+    val whole: FeatureSet            = features_with(core, Feature.compute_full_subgroups{});
+    val held:  opt[UnlicensedOption] = option_unlicensed(StageOption.full_subgroups{}, whole);
+    val size:  opt[UnlicensedOption] = option_unlicensed(StageOption.subgroup_size{}, whole);
+    if (sel held.some) { ret 3; }
+    if (sel size.none) { ret 3; }
+    val sizer: opt[Feature] = size.some.feature;
+    if (!(sel sizer.some && sel sizer.some.subgroup_size_control)) { ret 4; }
+    val sized: opt[UnlicensedOption] = option_unlicensed(StageOption.subgroup_size{},
+        features_with(core, Feature.subgroup_size_control{}));
+    if (sel sized.some) { ret 5; }
     ret 0;
 }
