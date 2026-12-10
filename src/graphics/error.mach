@@ -15,10 +15,12 @@ use boom.graphics.error.content.texture_error_message;
 use boom.graphics.error.mesh.mesh_error_message;
 use boom.graphics.error.mesh.model_error_message;
 use boom.graphics.feature.Unlicensed;
+use boom.graphics.feature.UnlicensedOption;
 use boom.graphics.feature.UnlicensedUsage;
 use boom.graphics.live.Live;
 use boom.graphics.require.Requirement;
 use boom.graphics.require.requirement_message;
+use boom.graphics.spirvread.LocalSize;
 use boom.vfs;
 use glfw.vulkan.SurfaceError;
 use allo: std.allocator;
@@ -236,16 +238,46 @@ pub tag ShaderError: u8 {
     usage:      UnlicensedUsage;
 }
 
+# a compute stage's local size against the subgroup size it is held to
+# ---
+# local:    the local size its module states
+# subgroup: the subgroup size it required, or the device's maxSubgroupSize
+#           when it asked for full subgroups without one
+pub rec SubgroupFit {
+    local:    LocalSize;
+    subgroup: u32;
+}
+
 # why a pipeline or its layout was refused
 # ---
-# no_bindings:       a descriptor set layout declared with no bindings
-# vertex_attribute:  a vertex attribute Vulkan cannot express
-# blend_unsupported: a blending pipeline for a pass whose attachment, at this
-#                    index, has a format the device cannot blend
+# no_bindings:         a descriptor set layout declared with no bindings
+# vertex_attribute:    a vertex attribute Vulkan cannot express
+# blend_unsupported:   a blending pipeline for a pass whose attachment, at this
+#                      index, has a format the device cannot blend
+# option:              a stage asked for an option no feature the device was
+#                      created with licenses; carries the option and the
+#                      Feature an app asks for in Requirements to allow it
+# subgroup_size:       a required subgroup size the device does not admit for a
+#                      compute stage: not a power of two, outside
+#                      SubgroupSizes.min and max, or compute not among its
+#                      stages; carries the size
+# local_size:          a compute stage asking for full subgroups whose local
+#                      size in X is not a multiple of the subgroup size it is
+#                      held to
+# workgroup_subgroups: a compute stage with a required subgroup size whose
+#                      workgroup holds more subgroups of it than
+#                      SubgroupSizes.max_workgroup_subgroups
+# no_local_size:       a compute stage asking for full subgroups or a subgroup
+#                      size whose module states no local size boom can read
 pub tag PipelineError: u8 {
     no_bindings;
     vertex_attribute;
-    blend_unsupported: usize;
+    blend_unsupported:   usize;
+    option:              UnlicensedOption;
+    subgroup_size:       u32;
+    local_size:          SubgroupFit;
+    workgroup_subgroups: SubgroupFit;
+    no_local_size;
 }
 
 # why a render target operation was refused
@@ -516,6 +548,15 @@ fun shader_message(e: ShaderError) str {
 fun pipeline_message(e: PipelineError) str {
     if (sel e.no_bindings)       { ret "a descriptor set layout with no bindings"; }
     if (sel e.blend_unsupported) { ret "a blend into a colour attachment whose format the device cannot blend"; }
+    if (sel e.option) {
+        ret "a pipeline stage asks for an option the device was not created with a feature for (see UnlicensedOption)";
+    }
+    if (sel e.subgroup_size) { ret "the device does not admit this subgroup size for a compute stage (see renderer_limits)"; }
+    if (sel e.local_size)    { ret "a compute stage with full subgroups has a local size X not a multiple of its subgroup size"; }
+    if (sel e.workgroup_subgroups) {
+        ret "a compute stage's workgroup holds more subgroups of its required size than the device allows";
+    }
+    if (sel e.no_local_size) { ret "a compute stage's module states no local size boom can read"; }
     ret "vertex format has an attribute Vulkan cannot express";
 }
 

@@ -52,13 +52,22 @@ use boom.graphics.device.Device;
 use boom.graphics.error.BufferError;
 use boom.graphics.error.Error;
 use boom.graphics.error.ImageError;
+use boom.graphics.error.PipelineError;
 use boom.graphics.error.ShaderError;
 use boom.graphics.error.Stage;
+use boom.graphics.error.SubgroupFit;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.feature.Feature;
+use boom.graphics.feature.FeatureSet;
 use boom.graphics.feature.ShaderStage;
+use boom.graphics.feature.StageOption;
+use boom.graphics.feature.SubgroupSizes;
+use boom.graphics.feature.UnlicensedOption;
 use boom.graphics.feature.features_has;
+use boom.graphics.feature.features_none;
+use boom.graphics.feature.features_with;
+use boom.graphics.feature.option_unlicensed;
 use boom.graphics.frame.MAX_FRAMES_IN_FLIGHT;
 use boom.graphics.limits.IMAGE_BASE;
 use boom.graphics.limits.MAX_IMAGE_BINDINGS;
@@ -73,6 +82,12 @@ use boom.graphics.pipeline.storage_set_layout;
 use boom.graphics.retire.Doomed;
 use boom.graphics.retire.Release;
 use boom.graphics.spirvread.COMPUTE_ENTRY;
+use boom.graphics.spirvread.LocalSize;
+use boom.graphics.spirvread.MODEL_GLCOMPUTE;
+use boom.graphics.spirvread.Sizing;
+use boom.graphics.spirvread.module_sized;
+use boom.graphics.spirvread.spv_is_module;
+use boom.graphics.spirvread.spv_local_size;
 use boom.graphics.vk.Vk;
 use boom.graphics.vk.vk_release;
 use boom.graphics.volume.Volume;
@@ -510,7 +525,35 @@ pub rec Compute {
     ready:    bool;
 }
 
-# Build a compute pipeline from a SPIR-V module.
+# What a compute stage asks of the device beyond its module, given when it is
+# built.
+#
+# The zero of every field is what compute builds, so an app starts from
+# compute_options_none and sets what it needs, and a field added later leaves
+# its code as it was. Each option is refused before any driver sees it when the
+# device was not created with its feature or cannot honour it for this module.
+# ---
+# full_subgroups: every subgroup of a workgroup is full, so a stage that deals
+#                 work out by lane can count on every lane being present.
+#                 Needs Feature.compute_full_subgroups, and a local size X that
+#                 is a multiple of subgroup_size, or of
+#                 Limits.subgroup_sizes.max without one
+# subgroup_size:  the one subgroup size the stage runs at, 0 for any. Needs
+#                 Feature.subgroup_size_control and a power of two the device
+#                 admits for compute in Limits.subgroup_sizes, and a workgroup
+#                 of at most max_workgroup_subgroups subgroups of it
+pub rec ComputeOptions {
+    full_subgroups: bool;
+    subgroup_size:  u32;
+}
+
+# the options of a stage that asks nothing beyond its module
+pub fun compute_options_none() ComputeOptions {
+    ret ComputeOptions{full_subgroups: false, subgroup_size: 0};
+}
+
+# Build a compute pipeline from a SPIR-V module, asking nothing of its stage
+# beyond the module.
 # ---
 # c:   the compute to initialise
 # d:   the device, from renderer_device
@@ -518,6 +561,18 @@ pub rec Compute {
 # len: its length in bytes
 # ret: ok, or why the module or pipeline was refused
 pub fun compute(c: *Compute, d: *Device, spv: *u8, len: usize) err[Error] {
+    ret compute_with(c, d, spv, len, compute_options_none());
+}
+
+# Build a compute pipeline from a SPIR-V module, with options for its stage.
+# ---
+# c:   the compute to initialise
+# d:   the device, from renderer_device
+# spv: the module's bytes, usually an #[embed]ed artifact
+# len: its length in bytes
+# o:   what the stage asks of the device, from compute_options_none
+# ret: ok, or why the module, its options or the pipeline were refused
+pub fun compute_with(c: *Compute, d: *Device, spv: *u8, len: usize, o: ComputeOptions) err[Error] {
     c.pipeline = nil;
     c.layout   = nil;
     c.empty    = nil;
@@ -529,6 +584,8 @@ pub fun compute(c: *Compute, d: *Device, spv: *u8, len: usize) err[Error] {
     val v:    *Vk        = d.vk;
     val fits: err[Error] = storage_bindings_fit(spv, len, v.limits.max_dispatch_bindings);
     if (sel fits.err) { ret fits; }
+    val allowed: err[Error] = compute_options_allowed(o, spv, len, v.limits.features, v.limits.subgroup_sizes);
+    if (sel allowed.err) { ret allowed; }
 
     val er: err[Error] = create_set_layout(v, nil, 0, ?c.empty);
     if (sel er.err) { ret er; }
@@ -563,13 +620,18 @@ pub fun compute(c: *Compute, d: *Device, spv: *u8, len: usize) err[Error] {
         ret mr;
     }
 
+    var sized: vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo;
+    sized.sType                = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    sized.pNext                = nil;
+    sized.requiredSubgroupSize = o.subgroup_size;
     var ci: vk.ComputePipelineCreateInfo;
-    ci.sType                     = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    ci.pNext                     = nil;
-    ci.flags                     = 0;
-    ci.stage.sType               = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    ci.stage.pNext               = nil;
-    ci.stage.flags               = 0;
+    ci.sType       = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    ci.pNext       = nil;
+    ci.flags       = 0;
+    ci.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.pNext = nil;
+    ci.stage.flags = stage_flags(o);
+    if (o.subgroup_size != 0) { ci.stage.pNext = (?sized)::ptr; }
     ci.stage.stage               = vk.SHADER_STAGE_COMPUTE_BIT::i32;
     ci.stage.module              = module;
     ci.stage.pName               = COMPUTE_ENTRY::*u8;
@@ -588,6 +650,71 @@ pub fun compute(c: *Compute, d: *Device, spv: *u8, len: usize) err[Error] {
     c.ready         = true;
     v.live.computes = v.live.computes + 1;
     ret err[Error].ok{};
+}
+
+# Whether a device created with a set of features, and admitting a set of
+# subgroup sizes, may build a compute stage of a module with options.
+#
+# Vulkan leaves a stage asking for what its device was not created with, or a
+# size or local size it cannot honour, as invalid usage a driver may build
+# anyway, so it is refused here naming what was wrong.
+# ---
+# o:       what the stage asks of the device
+# spv:     the module's bytes
+# len:     its length in bytes
+# enabled: what the device was created with, renderer_limits' features
+# sizes:   the subgroup sizes it admits, renderer_limits' subgroup_sizes
+# ret:     ok; option naming an option no feature licenses; subgroup_size for a
+#          size the device does not admit; not_spirv, or no_local_size when the
+#          module's local size cannot be read; local_size or
+#          workgroup_subgroups when it does not fit the subgroups asked for
+pub fun compute_options_allowed(o: ComputeOptions, spv: *u8, len: usize, enabled: FeatureSet,
+    sizes: SubgroupSizes) err[Error] {
+    if (!o.full_subgroups && o.subgroup_size == 0) { ret err[Error].ok{}; }
+    if (o.full_subgroups) {
+        val full: opt[UnlicensedOption] = option_unlicensed(StageOption.full_subgroups{}, enabled);
+        if (sel full.some) { ret err[Error].err{Error.pipeline{PipelineError.option{full.some}}}; }
+    }
+    if (o.subgroup_size != 0) {
+        val sized: opt[UnlicensedOption] = option_unlicensed(StageOption.subgroup_size{}, enabled);
+        if (sel sized.some) { ret err[Error].err{Error.pipeline{PipelineError.option{sized.some}}}; }
+        if (!subgroup_size_admitted(o.subgroup_size, sizes)) {
+            ret err[Error].err{Error.pipeline{PipelineError.subgroup_size{o.subgroup_size}}};
+        }
+    }
+
+    if (!spv_is_module(spv, len)) { ret err[Error].err{Error.shader{ShaderError.not_spirv{}}}; }
+    val read: opt[LocalSize] = spv_local_size(spv, len, MODEL_GLCOMPUTE, COMPUTE_ENTRY);
+    if (sel read.none) { ret err[Error].err{Error.pipeline{PipelineError.no_local_size{}}}; }
+    val local: LocalSize = read.some;
+
+    # a required size pins the subgroup, and without one a full one may be as wide as max
+    var subgroup: u32 = o.subgroup_size;
+    if (subgroup == 0) { subgroup = sizes.max; }
+    val fit: SubgroupFit = SubgroupFit{local: local, subgroup: subgroup};
+    if (o.full_subgroups && (subgroup == 0 || (local.x % subgroup) != 0)) {
+        ret err[Error].err{Error.pipeline{PipelineError.local_size{fit}}};
+    }
+    if (o.subgroup_size != 0) {
+        val invocations: u64 = local.x::u64 * local.y::u64 * local.z::u64;
+        if (invocations > sizes.max_workgroup_subgroups::u64 * o.subgroup_size::u64) {
+            ret err[Error].err{Error.pipeline{PipelineError.workgroup_subgroups{fit}}};
+        }
+    }
+    ret err[Error].ok{};
+}
+
+# whether a device admits a required subgroup size for a compute stage
+fun subgroup_size_admitted(size: u32, sizes: SubgroupSizes) bool {
+    if ((size & (size - 1)) != 0)             { ret false; }
+    if (size < sizes.min || size > sizes.max) { ret false; }
+    ret (sizes.stages & vk.SHADER_STAGE_COMPUTE_BIT) != 0;
+}
+
+# the stage create flags a compute stage's options set
+fun stage_flags(o: ComputeOptions) u32 {
+    if (o.full_subgroups) { ret vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT; }
+    ret 0;
 }
 
 # Delete a compute pipeline once the frames that may dispatch it have finished.
@@ -1109,4 +1236,99 @@ test batch_plan__staged_back_to_back_and_runs_keep_order {
     val empty: res[usize, Error] = batch_plan(64, ?writes[0], 3, ?regions[0]);
     if (!sel empty.err) { ret 10; }
     ret 0;
+}
+
+# the pipeline refusal a check returned, none when it accepted or refused otherwise
+#[testing]
+fun pipeline_refusal(r: err[Error]) opt[PipelineError] {
+    if (sel r.ok) { ret opt[PipelineError].none{}; }
+    val e: Error = r.err;
+    if (!(sel e.pipeline)) { ret opt[PipelineError].none{}; }
+    ret opt[PipelineError].some{e.pipeline};
+}
+
+# whether a check refused an option, naming the feature that allows it
+#[testing]
+fun option_refused(r: err[Error], f: Feature) bool {
+    val p: opt[PipelineError] = pipeline_refusal(r);
+    if (sel p.none) { ret false; }
+    val e: PipelineError = p.some;
+    if (!(sel e.option)) { ret false; }
+    val by: opt[Feature] = e.option.feature;
+    ret sel by.some && features_has(features_with(features_none(), by.some), f);
+}
+
+# the options compute_options_allowed checks against a module of a local size
+#[testing]
+fun options_allowed(o: ComputeOptions, x: u32, y: u32, enabled: FeatureSet, sizes: SubgroupSizes) err[Error] {
+    var m:   [256]u8;
+    val len: usize = module_sized(Sizing{local: LocalSize{x: x, y: y, z: 1}, name: COMPUTE_ENTRY}, ?m);
+    ret compute_options_allowed(o, ?m[0], len, enabled, sizes);
+}
+
+test compute_options_allowed__features_sizes_and_local_size {
+    val none: ComputeOptions = compute_options_none();
+    val full: ComputeOptions = ComputeOptions{full_subgroups: true};
+    val core: FeatureSet     = features_with(features_none(), Feature.core_1_0{});
+    var both: FeatureSet     = features_with(core, Feature.compute_full_subgroups{});
+    both = features_with(both, Feature.subgroup_size_control{});
+    var sizes: SubgroupSizes = SubgroupSizes{min: 16, max: 64, max_workgroup_subgroups: 4,
+        stages: vk.SHADER_STAGE_COMPUTE_BIT};
+    # no options ask nothing of the device, and set no flag and chain nothing
+    if (!accepted(options_allowed(none, 48, 1, core, SubgroupSizes{})))                          { ret 1; }
+    if (!accepted(compute_options_allowed(none, nil, 0, core, sizes)) || stage_flags(none) != 0) { ret 1; }
+    if (stage_flags(full) != vk.PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT)         { ret 2; }
+    # each option is refused until the device has its feature, naming it
+    if (!option_refused(options_allowed(full, 64, 1, core, sizes), Feature.compute_full_subgroups{})) { ret 3; }
+    val sized: ComputeOptions = ComputeOptions{subgroup_size: 32};
+    if (!option_refused(options_allowed(sized, 64, 1, features_with(core, Feature.compute_full_subgroups{}), sizes),
+        Feature.subgroup_size_control{})) { ret 4; }
+    if (!accepted(options_allowed(full, 64, 1, both, sizes)))  { ret 5; }
+    if (!accepted(options_allowed(sized, 64, 1, both, sizes))) { ret 5; }
+    # a size not a power of two, outside min and max, or not for compute is not admitted
+    if (!size_refused(options_allowed(ComputeOptions{subgroup_size: 48}, 96, 1, both, sizes), 48))    { ret 6; }
+    if (!size_refused(options_allowed(ComputeOptions{subgroup_size: 8}, 64, 1, both, sizes), 8))      { ret 7; }
+    if (!size_refused(options_allowed(ComputeOptions{subgroup_size: 128}, 128, 1, both, sizes), 128)) { ret 8; }
+    sizes.stages = vk.SHADER_STAGE_FRAGMENT_BIT;
+    if (!size_refused(options_allowed(sized, 64, 1, both, sizes), 32)) { ret 9; }
+    sizes.stages = vk.SHADER_STAGE_COMPUTE_BIT;
+    # full subgroups hold X to max, or to the required size when one is given
+    if (!fit_refused(options_allowed(full, 48, 1, both, sizes), true, 48, 64)) { ret 10; }
+    val full16: ComputeOptions = ComputeOptions{full_subgroups: true, subgroup_size: 16};
+    if (!accepted(options_allowed(full16, 48, 1, both, sizes))) { ret 11; }
+    if (!fit_refused(options_allowed(ComputeOptions{full_subgroups: true, subgroup_size: 32}, 48, 1, both, sizes),
+        true, 48, 32)) { ret 12; }
+    # a required size fits at most max_workgroup_subgroups subgroups in a workgroup
+    if (!fit_refused(options_allowed(full16, 64, 2, both, sizes), false, 64, 16)) { ret 13; }
+    if (!accepted(options_allowed(full16, 32, 2, both, sizes)))                   { ret 14; }
+    # a module whose compute stage states no size readable is refused when one is needed
+    var m:   [256]u8;
+    val len: usize              = module_sized(Sizing{local: LocalSize{x: 64, y: 1, z: 1}, name: "main"}, ?m);
+    val p:   opt[PipelineError] = pipeline_refusal(compute_options_allowed(full, ?m[0], len, both, sizes));
+    if (!(sel p.some && sel p.some.no_local_size))                         { ret 15; }
+    if (!accepted(compute_options_allowed(none, ?m[0], len, both, sizes))) { ret 16; }
+    ret 0;
+}
+
+# whether a check refused a subgroup size
+#[testing]
+fun size_refused(r: err[Error], size: u32) bool {
+    val p: opt[PipelineError] = pipeline_refusal(r);
+    ret sel p.some && (sel p.some.subgroup_size && p.some.subgroup_size == size);
+}
+
+# whether a check refused a local size, by the multiple rule or the subgroup
+# count, carrying X and the subgroup size it was held to
+#[testing]
+fun fit_refused(r: err[Error], multiple: bool, x: u32, subgroup: u32) bool {
+    val p: opt[PipelineError] = pipeline_refusal(r);
+    if (sel p.none) { ret false; }
+    val e: PipelineError = p.some;
+    if (sel e.local_size) {
+        ret multiple && e.local_size.local.x == x && e.local_size.subgroup == subgroup;
+    }
+    if (sel e.workgroup_subgroups) {
+        ret !multiple && e.workgroup_subgroups.local.x == x && e.workgroup_subgroups.subgroup == subgroup;
+    }
+    ret false;
 }
