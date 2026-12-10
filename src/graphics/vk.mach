@@ -35,9 +35,11 @@ use boom.graphics.feature.API_VERSION_1_2;
 use boom.graphics.feature.API_VERSION_1_3;
 use boom.graphics.feature.Blocks;
 use boom.graphics.feature.MAX_BLOCKS;
+use boom.graphics.feature.SubgroupSizes;
 use boom.graphics.feature.blocks_chain;
 use boom.graphics.feature.blocks_core;
 use boom.graphics.feature.blocks_query;
+use boom.graphics.feature.blocks_subgroup_sizes;
 use boom.graphics.feature.features_enabling;
 use boom.graphics.feature.features_none;
 use boom.graphics.feature.features_offered;
@@ -626,7 +628,8 @@ fun describe(d: vk.PhysicalDevice, props: *vk.PhysicalDeviceProperties, version:
 # features on their own, then one 1.1 query for the chained feature structs and
 # one for the property structs. A feature whose block is past the version, such
 # as bufferDeviceAddress below 1.2, is not offered, so a 1.1 device offering
-# only VK_KHR_buffer_device_address reports none.
+# only VK_KHR_buffer_device_address reports none. Its subgroup sizes are read
+# from the same property query.
 #
 # maxMemoryAllocationSize is maintenance3's, core in 1.1.
 fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceType,
@@ -634,7 +637,7 @@ fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceTyp
     var mem: vk.PhysicalDeviceMemoryProperties;
     vk.vkGetPhysicalDeviceMemoryProperties(d, ?mem);
     var more: Reported = Reported{timestamp_bits: timestamp_bits, max_memory_allocation_size: 0,
-        local_heap: local_heap_from(?mem, t), features: features_none()};
+        local_heap: local_heap_from(?mem, t), features: features_none(), subgroup_sizes: SubgroupSizes{}};
 
     var q: Blocks;
     blocks_query(?q, version, exts, n);
@@ -654,7 +657,8 @@ fun report(d: vk.PhysicalDevice, version: u32, timestamp_bits: u32, t: DeviceTyp
         pp.pNext = properties;
         vk.vkGetPhysicalDeviceProperties2(d, ?pp);
     }
-    more.features = features_offered(?q, version);
+    more.features       = features_offered(?q, version);
+    more.subgroup_sizes = blocks_subgroup_sizes(?q);
     if (version < API_VERSION_1_1) { ret more; }
 
     var m3: vk.PhysicalDeviceMaintenance3Properties;

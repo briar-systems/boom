@@ -42,18 +42,25 @@ pub val SPV_VERSION_1_4: u32 = 0x00010400;
 pub val SPV_VERSION_1_5: u32 = 0x00010500;
 
 # The opcodes this reader decodes.
-pub val OP_ENTRY_POINT:        u32 = 15;
-pub val OP_CAPABILITY:         u32 = 17;
-pub val OP_TYPE_VOID:          u32 = 19;
-pub val OP_TYPE_IMAGE:         u32 = 25;
-pub val OP_TYPE_ARRAY:         u32 = 28;
-pub val OP_TYPE_RUNTIME_ARRAY: u32 = 29;
-pub val OP_TYPE_STRUCT:        u32 = 30;
-pub val OP_TYPE_POINTER:       u32 = 32;
-pub val OP_TYPE_FUNCTION:      u32 = 33;
-pub val OP_VARIABLE:           u32 = 59;
-pub val OP_DECORATE:           u32 = 71;
-pub val OP_MEMBER_DECORATE:    u32 = 72;
+pub val OP_ENTRY_POINT:             u32 = 15;
+pub val OP_EXECUTION_MODE:          u32 = 16;
+pub val OP_CAPABILITY:              u32 = 17;
+pub val OP_TYPE_INT:                u32 = 21;
+pub val OP_TYPE_VOID:               u32 = 19;
+pub val OP_TYPE_IMAGE:              u32 = 25;
+pub val OP_TYPE_ARRAY:              u32 = 28;
+pub val OP_TYPE_RUNTIME_ARRAY:      u32 = 29;
+pub val OP_TYPE_STRUCT:             u32 = 30;
+pub val OP_TYPE_POINTER:            u32 = 32;
+pub val OP_TYPE_FUNCTION:           u32 = 33;
+pub val OP_VARIABLE:                u32 = 59;
+pub val OP_DECORATE:                u32 = 71;
+pub val OP_MEMBER_DECORATE:         u32 = 72;
+pub val OP_CONSTANT:                u32 = 43;
+pub val OP_CONSTANT_COMPOSITE:      u32 = 44;
+pub val OP_SPEC_CONSTANT:           u32 = 50;
+pub val OP_SPEC_CONSTANT_COMPOSITE: u32 = 51;
+pub val OP_EXECUTION_MODE_ID:       u32 = 331;
 
 # The decorations this reader looks for.
 pub val DEC_BLOCK:          u32 = 2;
@@ -63,6 +70,12 @@ pub val DEC_NON_WRITABLE:   u32 = 24;
 pub val DEC_BINDING:        u32 = 33;
 pub val DEC_DESCRIPTOR_SET: u32 = 34;
 pub val DEC_OFFSET:         u32 = 35;
+pub val DEC_BUILT_IN:       u32 = 11;
+
+# The execution modes and the built-in that state a compute stage's local size.
+pub val MODE_LOCAL_SIZE:        u32 = 17;
+pub val MODE_LOCAL_SIZE_ID:     u32 = 38;
+pub val BUILTIN_WORKGROUP_SIZE: u32 = 25;
 
 # The storage classes a descriptor is bound in.
 pub val CLASS_UNIFORM_CONSTANT: u32 = 0;
@@ -72,6 +85,8 @@ pub val CLASS_STORAGE_BUFFER:   u32 = 12;
 # The execution models of the stages a graphics pipeline runs.
 pub val MODEL_VERTEX:   u32 = 0;
 pub val MODEL_FRAGMENT: u32 = 4;
+# The execution model of a compute stage.
+pub val MODEL_GLCOMPUTE: u32 = 5;
 
 # The names a pipeline looks each stage's entry point up by. One module may
 # carry an entry point for every stage, and these say which is whose, to the
@@ -638,6 +653,128 @@ pub fun spv_max_array_stride(m: *u8, len: usize) u32 {
     ret best;
 }
 
+# a compute stage's workgroup size, in invocations along each axis
+pub rec LocalSize {
+    x: u32;
+    y: u32;
+    z: u32;
+}
+
+# The local size of the entry point of an execution model and name, or none
+# when the module does not state it in a form this reader resolves.
+#
+# THREE SPELLINGS, ONE WINNER. A WorkgroupSize built-in decorating a constant
+# overrides any execution mode. Without one, LocalSize states the size as
+# literals and LocalSizeId as ids of constants. A specialization constant is
+# read at its default, which is what it holds, since boom passes no
+# specialization info.
+# ---
+# m:     the module's bytes
+# len:   its length in bytes
+# model: the stage's execution model
+# name:  the name a pipeline looks the stage's entry point up by
+pub fun spv_local_size(m: *u8, len: usize, model: u32, name: str) opt[LocalSize] {
+    if (!spv_is_module(m, len)) { ret opt[LocalSize].none{}; }
+    val entry: opt[u32] = spv_entry_function(m, len, model, name);
+    if (sel entry.none) { ret opt[LocalSize].none{}; }
+
+    var builtin: opt[u32]       = opt[u32].none{};
+    var mode:    opt[LocalSize] = opt[LocalSize].none{};
+    var ids:     opt[LocalSize] = opt[LocalSize].none{};
+    val words:   usize          = len / 4;
+    var at:      usize          = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[LocalSize].none{}; }
+        val op: u32 = spv_op(m, at);
+        # OpDecorate: target, BuiltIn, WorkgroupSize
+        if (op == OP_DECORATE && n >= 4 && spv_word(m, at + 2) == DEC_BUILT_IN
+            && spv_word(m, at + 3) == BUILTIN_WORKGROUP_SIZE) {
+            builtin = opt[u32].some{spv_word(m, at + 1)};
+        }
+        # OpExecutionMode and OpExecutionModeId: entry point, mode, three operands
+        if ((op == OP_EXECUTION_MODE || op == OP_EXECUTION_MODE_ID) && n >= 6 && spv_word(m, at + 1) == entry.some) {
+            val size: LocalSize = LocalSize{x: spv_word(m, at + 3), y: spv_word(m, at + 4), z: spv_word(m, at + 5)};
+            if (op == OP_EXECUTION_MODE && spv_word(m, at + 2) == MODE_LOCAL_SIZE) {
+                mode = opt[LocalSize].some{size};
+            }
+            if (op == OP_EXECUTION_MODE_ID && spv_word(m, at + 2) == MODE_LOCAL_SIZE_ID) {
+                ids = opt[LocalSize].some{size};
+            }
+        }
+        at = at + n;
+    }
+
+    if (sel builtin.some) { ret spv_composite_size(m, len, builtin.some); }
+    if (sel mode.some)    { ret mode; }
+    if (sel ids.none)     { ret opt[LocalSize].none{}; }
+    ret spv_sized_by_ids(m, len, ids.some);
+}
+
+# the function id of the entry point of an execution model and name
+fun spv_entry_function(m: *u8, len: usize, model: u32, name: str) opt[u32] {
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[u32].none{}; }
+        # OpEntryPoint: execution model, function id, name, interface ids
+        if (spv_op(m, at) == OP_ENTRY_POINT && n >= 4 && spv_word(m, at + 1) == model) {
+            val named: usize = spv_string_words(m, at + 3, at + n);
+            if (named != 0 && str_equals(?m[(at + 3) * 4], name)) { ret opt[u32].some{spv_word(m, at + 2)}; }
+        }
+        at = at + n;
+    }
+    ret opt[u32].none{};
+}
+
+# the value of a 32-bit scalar constant or specialization constant id
+fun spv_scalar(m: *u8, len: usize, id: u32) opt[u32] {
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[u32].none{}; }
+        val op: u32 = spv_op(m, at);
+        # OpConstant and OpSpecConstant: result type, result id, value
+        if ((op == OP_CONSTANT || op == OP_SPEC_CONSTANT) && n == 4 && spv_word(m, at + 2) == id) {
+            ret opt[u32].some{spv_word(m, at + 3)};
+        }
+        at = at + n;
+    }
+    ret opt[u32].none{};
+}
+
+# a local size whose axes are the ids of scalar constants
+fun spv_sized_by_ids(m: *u8, len: usize, ids: LocalSize) opt[LocalSize] {
+    val x: opt[u32] = spv_scalar(m, len, ids.x);
+    val y: opt[u32] = spv_scalar(m, len, ids.y);
+    val z: opt[u32] = spv_scalar(m, len, ids.z);
+    if (sel x.none) { ret opt[LocalSize].none{}; }
+    if (sel y.none) { ret opt[LocalSize].none{}; }
+    if (sel z.none) { ret opt[LocalSize].none{}; }
+    ret opt[LocalSize].some{LocalSize{x: x.some, y: y.some, z: z.some}};
+}
+
+# the local size a three-wide constant composite id holds
+fun spv_composite_size(m: *u8, len: usize, id: u32) opt[LocalSize] {
+    val words: usize = len / 4;
+    var at:    usize = SPV_HEADER_WORDS;
+    for (at < words) {
+        val n: usize = spv_len(m, at);
+        if (n == 0) { ret opt[LocalSize].none{}; }
+        val op: u32 = spv_op(m, at);
+        # OpConstantComposite and OpSpecConstantComposite: result type, result id, constituents
+        if ((op == OP_CONSTANT_COMPOSITE || op == OP_SPEC_CONSTANT_COMPOSITE) && n == 6
+            && spv_word(m, at + 2) == id) {
+            ret spv_sized_by_ids(m, len,
+                LocalSize{x: spv_word(m, at + 3), y: spv_word(m, at + 4), z: spv_word(m, at + 5)});
+        }
+        at = at + n;
+    }
+    ret opt[LocalSize].none{};
+}
+
 # --------------------------------------------------------------------- tests
 
 # little-endian bytes of a module's words, for a test to hand a reader
@@ -750,6 +887,69 @@ fun stores(s: Storing) bool {
     ret spv_writable_storage(?m[0], len, MODEL_FRAGMENT, "main");
 }
 
+# what module_sized builds: one compute entry point and how it states its size
+# ---
+# local:   the size the execution mode states
+# ids:     LocalSizeId by constants rather than LocalSize by literals
+# builtin: the size a WorkgroupSize built-in holds, none for no built-in
+# name:    the entry point's name
+#[testing]
+pub rec Sizing {
+    local:   LocalSize;
+    ids:     bool;
+    builtin: opt[LocalSize];
+    name:    str;
+}
+
+# A module of a header, Shader, a GLCompute entry point of function id 5 and
+# its size, stated as Sizing says.
+# ---
+# s:   what to build
+# out: where its bytes go
+# ret: its length in bytes
+#[testing]
+pub fun module_sized(s: Sizing, out: *[256]u8) usize {
+    var w: [64]u32;
+    w[0] = SPV_MAGIC;
+    w[1] = SPV_VERSION_1_5;
+    w[3] = 32;
+    var n: usize = spv_emit(?w, SPV_HEADER_WORDS, OP_CAPABILITY, CAP_SHADER);
+    n = spv_emit_entry(?w, n, MODEL_GLCOMPUTE, s.name, false);
+    if (s.ids)              { n = spv_emit(?w, n, OP_EXECUTION_MODE_ID, 5, MODE_LOCAL_SIZE_ID, 10, 11, 12); }
+    or                      { n = spv_emit(?w, n, OP_EXECUTION_MODE, 5, MODE_LOCAL_SIZE, s.local.x, s.local.y, s.local.z); }
+    if (sel s.builtin.some) { n = spv_emit(?w, n, OP_DECORATE, 20, DEC_BUILT_IN, BUILTIN_WORKGROUP_SIZE); }
+    n = spv_emit(?w, n, OP_TYPE_INT, 6, 32, 0);
+    if (s.ids) {
+        n = spv_emit(?w, n, OP_CONSTANT, 6, 10, s.local.x);
+        n = spv_emit(?w, n, OP_CONSTANT, 6, 11, s.local.y);
+        n = spv_emit(?w, n, OP_CONSTANT, 6, 12, s.local.z);
+    }
+    if (sel s.builtin.some) {
+        val b: LocalSize = s.builtin.some;
+        n = spv_emit(?w, n, OP_SPEC_CONSTANT, 6, 21, b.x);
+        n = spv_emit(?w, n, OP_SPEC_CONSTANT, 6, 22, b.y);
+        n = spv_emit(?w, n, OP_SPEC_CONSTANT, 6, 23, b.z);
+        n = spv_emit(?w, n, OP_SPEC_CONSTANT_COMPOSITE, 7, 20, 21, 22, 23);
+    }
+    ret spv_pack(?w[0], n, ?out[0][0]);
+}
+
+# the local size spv_local_size reads from a module module_sized builds,
+# looked up as a boom compute stage is
+#[testing]
+fun sized(s: Sizing) opt[LocalSize] {
+    var m:   [256]u8;
+    val len: usize = module_sized(s, ?m);
+    ret spv_local_size(?m[0], len, MODEL_GLCOMPUTE, COMPUTE_ENTRY);
+}
+
+# whether a read local size is the one given
+#[testing]
+fun sized_as(r: opt[LocalSize], x: u32, y: u32, z: u32) bool {
+    if (sel r.none) { ret false; }
+    ret r.some.x == x && r.some.y == y && r.some.z == z;
+}
+
 test spv_writable_storage__decoration_decides {
     if (!stores(Storing{}))              { ret 1; }
     if (stores(Storing{variable: true})) { ret 2; }
@@ -792,5 +992,19 @@ test spv_is_module__refuses_non_modules {
     # A byte count that is not a whole number of words.
     if (spv_is_module(?bytes[0], 30)) { ret 3; }
     if (spv_is_module(nil, 32))       { ret 4; }
+    ret 0;
+}
+
+test spv_local_size__each_spelling {
+    val local: LocalSize = LocalSize{x: 64, y: 2, z: 1};
+    if (!sized_as(sized(Sizing{local: local, name: COMPUTE_ENTRY}), 64, 2, 1))            { ret 1; }
+    if (!sized_as(sized(Sizing{local: local, ids: true, name: COMPUTE_ENTRY}), 64, 2, 1)) { ret 2; }
+    # the built-in overrides either execution mode
+    val wide: opt[LocalSize] = opt[LocalSize].some{LocalSize{x: 32, y: 4, z: 2}};
+    if (!sized_as(sized(Sizing{local: local, builtin: wide, name: COMPUTE_ENTRY}), 32, 4, 2))            { ret 3; }
+    if (!sized_as(sized(Sizing{local: local, ids: true, builtin: wide, name: COMPUTE_ENTRY}), 32, 4, 2)) { ret 4; }
+    # another entry point's size is not the compute stage's
+    val other: opt[LocalSize] = sized(Sizing{local: local, name: "main"});
+    if (sel other.some) { ret 5; }
     ret 0;
 }
