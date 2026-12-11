@@ -628,13 +628,13 @@ anything else its own source imports directly, under the project id:
 ```toml
 [dep.boom]
 git = "https://github.com/briar-systems/boom"
-version = "^0.56.0"
+version = "^0.57.0"
 ```
 
 `mach dep add . boom --git https://github.com/briar-systems/boom` writes that
 stanza and realizes boom's whole closure one level deep under the consumer's
 `dep/`. boom declares each library it depends on by release version, pinned by
-its gitlinks. A root's `ref` or `path` declaration overrides every requirer beneath it, so a
+the `pin` key in its `mach.toml`. A root's `ref` or `path` declaration overrides every requirer beneath it, so a
 root that also declares `std` (every `mach init` root does) decides the std the
 whole closure builds against, and a root pinning a `std` older than the one boom
 needs is how a build fails inside `dep/boom` (#184).
@@ -652,15 +652,15 @@ mach test .
 mach test . -a tests
 ```
 
-boom requires mach 7 and builds against std 10. mach tests one artifact's
+boom requires mach 8 and builds against std 10. mach tests one artifact's
 closure, so the text fixture, which the library does not reach,
 runs under the test-only `tests` artifact. `test/selections/verify.sh` fails
 when a test declared under `src` is collected by neither run on any target.
 
-boom's own `dep/` is pinned by gitlinks, so `mach dep pull .` lands on the
-committed closure. A demo is an untracked root that declares boom by path
-and carries no pin of its own, so it resolves with
-`cd demo/cube && mach dep update . --all` before `mach build .`.
+boom's own `dep/` is pinned by its manifest, so `mach dep pull .` lands on the
+committed closure. A demo is a root of its own that declares boom by path and
+pins the rest of its closure in its manifest, so `mach dep pull demo/cube`
+realizes it before `mach build demo/cube`.
 
 The built-in shaders are the `shader-*` artifacts on the `spirv` target, which
 `mach build .` produces before the library that embeds them. `mach check .`
