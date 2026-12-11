@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-11
+
+### Changed
+- **Breaking: requires mach 8 and builds against std 10.9.1** (briar-systems/mach#5311). `[project].mach` moves from `^7` to `^8` in the library and every demo. Every pin lives in its `mach.toml` as `pin`, where the root had gitlinks. `.gitmodules` is gone and `dep/` is ignored, so `mach dep pull .` realizes the closure. Each demo pins its own closure, so `mach dep pull demo/<name>` realizes it.
+- **Breaking: boom moves to the mach 8 releases of its libraries**, across their breaking lines: glfw `^0.13.0`, audio `^0.13.0` and vk `^0.10.0`, whose callback and loaded-pointer types are called by the platform's C convention, plus image 0.9.1, font 0.11.1, gltf 0.9.1, shader 0.7.1 and blit 0.17.1. `demo/blit` moves to gl `^0.9.0`. A consumer that declares any of these libraries itself must raise it with boom.
+- The Vulkan bootstrap names `glfwGetInstanceProcAddress` directly as `vk.GetInstanceProcAddr`, whose signature and convention it now matches, instead of reinterpreting it.
+
 ## [0.56.0] - 2026-12-10
 
 ### Added
