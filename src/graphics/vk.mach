@@ -23,6 +23,7 @@
 use boom.graphics.error.DeviceError;
 use boom.graphics.error.Error;
 use boom.graphics.error.LoaderError;
+use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
 use boom.graphics.error.vk_failed;
 use boom.graphics.extension.EXT_MEMORY_BUDGET_EXTENSION_NAME;
@@ -74,6 +75,8 @@ use glfw.lib.glfw;
 use glfw.vulkan.SurfaceError;
 use allo: std.allocator;
 use std.allocator.page;
+use std.collections.vector;
+use std.collections.vector.Vector;
 use std.process.env;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -135,6 +138,8 @@ fun requested_api_version() u32 {
 # present_queue:   Queue for presentation; may equal graphics_queue.
 # graphics_family: Family index behind graphics_queue.
 # present_family:  Family index behind present_queue.
+# pipeline_cache:  Shared Vulkan pipeline cache for graphics and compute pipelines,
+#                  or nil when the entry point is absent.
 # retire:          The frame clock and the objects waiting on it; see retire.
 # ready:           Whether bring-up completed.
 pub rec Vk {
@@ -153,6 +158,7 @@ pub rec Vk {
     present_family:  u32;
     color_format:    i32;
     color_space:     i32;
+    pipeline_cache:  vk.PipelineCache;
     live:            Live;
     retire:          Retire;
     ready:           bool;
@@ -164,7 +170,8 @@ pub rec Vk {
 # a window carrying a GL context cannot back a Vulkan surface. The device is
 # one meeting require; see boom.graphics.require.
 pub fun vk_init(v: *Vk, window: glfw.Window, app_name: str, require: *Requirements) err[Error] {
-    v.ready = false;
+    v.ready          = false;
+    v.pipeline_cache = nil;
     retire_init(?v.retire);
     v.live = Live{textures: 0, meshes: 0, models: 0, targets: 0, fonts: 0, shaders: 0,
         buffers: 0, computes: 0, uis: 0};
@@ -298,6 +305,22 @@ pub fun vk_init(v: *Vk, window: glfw.Window, app_name: str, require: *Requiremen
     }
     v.color_format = picked.ok.format;
     v.color_space  = picked.ok.colorSpace;
+
+    if (vk.vkCreatePipelineCache != nil) {
+        var pci: vk.PipelineCacheCreateInfo;
+        pci.sType           = vk.STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pci.pNext           = nil;
+        pci.flags           = 0;
+        pci.initialDataSize = 0;
+        pci.pInitialData    = nil;
+        val cached: i32 = vk.vkCreatePipelineCache(v.device, ?pci, nil, ?v.pipeline_cache);
+        if (cached != vk.SUCCESS) {
+            v.pipeline_cache = nil;
+            vk.vkDestroyDevice(v.device, nil);
+            destroy_surface_and_instance(v);
+            ret err[Error].err{vk_failed(VkCall.create_pipeline_cache{}, cached)};
+        }
+    }
 
     v.ready = true;
     ret err[Error].ok{};
@@ -874,6 +897,119 @@ pub fun enumerated(rc: i32) bool {
     ret rc == vk.SUCCESS || rc == vk.INCOMPLETE;
 }
 
+# Seed the device's Vulkan pipeline cache from serialized bytes.
+#
+# Creates a temporary VkPipelineCache from data and merges it into the device's
+# pipeline cache, or adopts it if none existed yet. Empty or nil input is a
+# no-op. Per the Vulkan specification, drivers ignore incompatible or corrupted
+# initial data rather than failing.
+# ---
+# v:    the Vulkan device
+# data: serialized pipeline cache bytes, or nil when len is zero
+# len:  byte length of data
+# ret:  ok, uninitialized when v is not ready, or vulkan on cache creation or merge failure
+pub fun vk_pipeline_cache_load(v: *Vk, data: *u8, len: usize) err[Error] {
+    if (v == nil || !v.ready) {
+        ret err[Error].err{Error.uninitialized{Stage.device{}}};
+    }
+    if (data == nil || len == 0) {
+        ret err[Error].ok{};
+    }
+    if (vk.vkCreatePipelineCache == nil || vk.vkDestroyPipelineCache == nil) {
+        ret err[Error].ok{};
+    }
+    if (v.pipeline_cache != nil && vk.vkMergePipelineCaches == nil) {
+        ret err[Error].ok{};
+    }
+
+    var pci: vk.PipelineCacheCreateInfo;
+    pci.sType           = vk.STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pci.pNext           = nil;
+    pci.flags           = 0;
+    pci.initialDataSize = len::u64;
+    pci.pInitialData    = data::ptr;
+
+    var loaded: vk.PipelineCache = nil;
+    val made:   i32              = vk.vkCreatePipelineCache(v.device, ?pci, nil, ?loaded);
+    if (made != vk.SUCCESS) {
+        ret err[Error].err{vk_failed(VkCall.create_pipeline_cache{}, made)};
+    }
+
+    if (v.pipeline_cache == nil) {
+        v.pipeline_cache = loaded;
+        ret err[Error].ok{};
+    }
+
+    var src:    vk.PipelineCache = loaded;
+    val merged: i32              = vk.vkMergePipelineCaches(v.device, v.pipeline_cache, 1, ?src);
+    vk.vkDestroyPipelineCache(v.device, loaded, nil);
+    if (merged != vk.SUCCESS) {
+        ret err[Error].err{vk_failed(VkCall.merge_pipeline_caches{}, merged)};
+    }
+    ret err[Error].ok{};
+}
+
+# Serialize the device's Vulkan pipeline cache into a caller-owned byte vector.
+#
+# Uses the two-call vkGetPipelineCacheData query and retries if the cache grows
+# between calls. Returns an empty vector when the device has no pipeline cache.
+# ---
+# v:   the Vulkan device
+# a:   allocator for the returned Vector[u8]
+# ret: serialized cache bytes, uninitialized when v is not ready, or alloc or
+#      vulkan on failure
+pub fun vk_pipeline_cache_data(v: *Vk, a: *allo.Allocator) res[Vector[u8], Error] {
+    if (v == nil || !v.ready) {
+        ret res[Vector[u8], Error].err{Error.uninitialized{Stage.device{}}};
+    }
+    if (a == nil) {
+        ret res[Vector[u8], Error].err{Error.alloc{allo.Error.invalid{}}};
+    }
+    var out: Vector[u8] = vector.init[u8](a);
+    if (v.pipeline_cache == nil || vk.vkGetPipelineCacheData == nil) {
+        ret res[Vector[u8], Error].ok{out};
+    }
+
+    var tries: u32 = 0;
+    for (tries < 4) {
+        var size:  u64 = 0;
+        val sized: i32 = vk.vkGetPipelineCacheData(v.device, v.pipeline_cache, ?size, nil);
+        if (sized != vk.SUCCESS) {
+            vector.dnit[u8](?out);
+            ret res[Vector[u8], Error].err{vk_failed(VkCall.get_pipeline_cache_data{}, sized)};
+        }
+        if (size == 0) {
+            vector.dnit[u8](?out);
+            ret res[Vector[u8], Error].ok{vector.init[u8](a)};
+        }
+
+        val want: usize = size::usize;
+        if (out.cap < want) {
+            vector.dnit[u8](?out);
+            val got: res[*u8, allo.Error] = allo.allocate[u8](a, want);
+            if (sel got.err) {
+                ret res[Vector[u8], Error].err{Error.alloc{got.err}};
+            }
+            out = Vector[u8]{a: a, data: got.ok, len: 0, cap: want};
+        }
+
+        var written: u64 = size;
+        val rc:      i32 = vk.vkGetPipelineCacheData(v.device, v.pipeline_cache, ?written, out.data::ptr);
+        if (rc == vk.SUCCESS) {
+            out.len = written::usize;
+            ret res[Vector[u8], Error].ok{out};
+        }
+        if (rc != vk.INCOMPLETE) {
+            vector.dnit[u8](?out);
+            ret res[Vector[u8], Error].err{vk_failed(VkCall.get_pipeline_cache_data{}, rc)};
+        }
+        tries = tries + 1;
+    }
+
+    vector.dnit[u8](?out);
+    ret res[Vector[u8], Error].err{vk_failed(VkCall.get_pipeline_cache_data{}, vk.INCOMPLETE)};
+}
+
 # Tear down in reverse order of creation.
 #
 # The surface outlives the device and must be destroyed with the instance still
@@ -883,6 +1019,10 @@ pub fun vk_dnit(v: *Vk) {
     if (!v.ready) { ret; }
     # whatever still waits on a frame goes before the device it belongs to
     retire_dnit(?v.retire, v.device);
+    if (v.pipeline_cache != nil && vk.vkDestroyPipelineCache != nil) {
+        vk.vkDestroyPipelineCache(v.device, v.pipeline_cache, nil);
+        v.pipeline_cache = nil;
+    }
     vk.vkDestroyDevice(v.device, nil);
     vk.vkDestroySurfaceKHR(v.instance, v.surface, nil);
     vk.vkDestroyInstance(v.instance, nil);
