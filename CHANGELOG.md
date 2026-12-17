@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-17
+
 ### Added
 - Vulkan pipeline cache support on `Vk`: `vk_init` creates an empty `VkPipelineCache`, `vk_dnit` destroys it, and both graphics and compute pipeline creation pass it to Vulkan (#389).
 - `device_pipeline_cache_load` and `device_pipeline_cache_data` on `Device` (forwarded from `boom.graphics`) to seed the pipeline cache from previously persisted bytes and serialize its contents into a caller-owned `Vector[u8]` (#389).
 - `VkCall.create_pipeline_cache`, `VkCall.merge_pipeline_caches`, and `VkCall.get_pipeline_cache_data` with corresponding error messages (#389).
+
+### Changed
+- Takes `mach-gltf` `0.10.0`, which moves boom's transitive `mach-json` pin to `0.2.0` (#388).
 
 ## [0.57.0] - 2026-12-11
 
