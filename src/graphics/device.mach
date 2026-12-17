@@ -15,13 +15,27 @@
 use boom.graphics.error.Error;
 use boom.graphics.error.Stage;
 use boom.graphics.error.VkCall;
+#[testing]
+use boom.graphics.error.error_message;
 use boom.graphics.error.vk_failed;
 use boom.graphics.live.Live;
 use boom.graphics.vk.Vk;
+use boom.graphics.vk.vk_pipeline_cache_data;
+use boom.graphics.vk.vk_pipeline_cache_load;
+use allo: std.allocator;
+#[testing]
+use T:    std.allocator.testing;
+#[testing]
+use std.collections.vector;
+use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+#[testing]
+use std.types.string.str_equals;
 use vk.lib.vk;
 
 # What a resource constructor needs.
@@ -67,6 +81,40 @@ pub fun device_live(d: *Device) Live {
     ret d.vk.live;
 }
 
+# Seed the device's Vulkan pipeline cache from previously saved bytes.
+#
+# Bytes from another driver, device, or version are ignored by Vulkan as an
+# empty cache, so a caller may pass back whatever it persisted without
+# validating headers itself. Empty or nil data is a no-op.
+# ---
+# d:    the device, from renderer_device
+# data: serialized pipeline cache bytes, or nil when len is zero
+# len:  byte length of data
+# ret:  ok, uninitialized when d is not ready, or vulkan on failure
+pub fun device_pipeline_cache_load(d: *Device, data: *u8, len: usize) err[Error] {
+    if (d == nil || !d.ready) {
+        ret err[Error].err{Error.uninitialized{Stage.device{}}};
+    }
+    ret vk_pipeline_cache_load(d.vk, data, len);
+}
+
+# Serialize the device's Vulkan pipeline cache for persistence.
+#
+# The returned Vector[u8] is allocated from a and owned by the caller, who
+# releases it with vector.dnit[u8]. Returns an empty vector when the device has
+# no pipeline cache.
+# ---
+# d:   the device, from renderer_device
+# a:   allocator for the returned byte buffer
+# ret: serialized cache bytes, uninitialized when d is not ready, or alloc or
+#      vulkan on failure
+pub fun device_pipeline_cache_data(d: *Device, a: *allo.Allocator) res[Vector[u8], Error] {
+    if (d == nil || !d.ready) {
+        ret res[Vector[u8], Error].err{Error.uninitialized{Stage.device{}}};
+    }
+    ret vk_pipeline_cache_data(d.vk, a);
+}
+
 # Destroy the upload pool.
 #
 # The device itself is borrowed, not owned, so it is not destroyed here.
@@ -89,5 +137,74 @@ test device_init__refuses_unready_or_nil_vk {
     if (d.ready)                  { ret 3; }
     val none: err[Error] = device_init(?d, nil);
     if (!sel none.err) { ret 4; }
+    ret 0;
+}
+
+test device_pipeline_cache_load__guards_and_noop {
+    var bytes: [4]u8 = [4]u8{1, 2, 3, 4};
+
+    val nil_dev: err[Error] = device_pipeline_cache_load(nil, ?bytes[0], 4);
+    if (!sel nil_dev.err)               { ret 1; }
+    if (!sel nil_dev.err.uninitialized) { ret 2; }
+
+    var d:       Device;
+    val unready: err[Error] = device_pipeline_cache_load(?d, ?bytes[0], 4);
+    if (!sel unready.err)               { ret 3; }
+    if (!sel unready.err.uninitialized) { ret 4; }
+
+    var v: Vk;
+    v.ready          = true;
+    v.pipeline_cache = nil;
+    d.vk             = ?v;
+    d.ready          = true;
+
+    # empty or nil data succeeds as a no-op
+    val empty: err[Error] = device_pipeline_cache_load(?d, ?bytes[0], 0);
+    if (sel empty.err) { ret 3; }
+    val nil_data: err[Error] = device_pipeline_cache_load(?d, nil, 4);
+    if (sel nil_data.err) { ret 4; }
+
+    # without a Vulkan loader, entry points are nil and loading is a no-op
+    val no_loader: err[Error] = device_pipeline_cache_load(?d, ?bytes[0], 4);
+    if (sel no_loader.err) { ret 5; }
+    ret 0;
+}
+
+test device_pipeline_cache_data__guards_and_empty_cache {
+    var t:     T.Testing;
+    val began: err[allo.Error] = T.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { T.dnit(?t); }
+    val a: *allo.Allocator = T.allocator_of(?t);
+
+    val nil_dev: res[Vector[u8], Error] = device_pipeline_cache_data(nil, a);
+    if (!sel nil_dev.err)               { ret 2; }
+    if (!sel nil_dev.err.uninitialized) { ret 3; }
+
+    var d:       Device;
+    val unready: res[Vector[u8], Error] = device_pipeline_cache_data(?d, a);
+    if (!sel unready.err)               { ret 4; }
+    if (!sel unready.err.uninitialized) { ret 5; }
+
+    var v: Vk;
+    v.ready          = true;
+    v.pipeline_cache = nil;
+    d.vk             = ?v;
+    d.ready          = true;
+
+    val nil_alloc: res[Vector[u8], Error] = device_pipeline_cache_data(?d, nil);
+    if (!sel nil_alloc.err)       { ret 6; }
+    if (!sel nil_alloc.err.alloc) { ret 7; }
+
+    val got: res[Vector[u8], Error] = device_pipeline_cache_data(?d, a);
+    if (sel got.err) { ret 5; }
+    var out: Vector[u8] = got.ok;
+    if (vector.length[u8](?out) != 0) { ret 6; }
+    vector.dnit[u8](?out);
+    if (!T.clean(?t)) { ret 7; }
+
+    if (!str_equals(error_message(vk_failed(VkCall.create_pipeline_cache{}, -1)), "vkCreatePipelineCache failed"))    { ret 8; }
+    if (!str_equals(error_message(vk_failed(VkCall.merge_pipeline_caches{}, -1)), "vkMergePipelineCaches failed"))    { ret 9; }
+    if (!str_equals(error_message(vk_failed(VkCall.get_pipeline_cache_data{}, -1)), "vkGetPipelineCacheData failed")) { ret 10; }
     ret 0;
 }
