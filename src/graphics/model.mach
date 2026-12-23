@@ -139,7 +139,7 @@ fun build_order(sk: *Skeleton) err[Error] {
 # the node a skin joint names, refusing a reference past the document's nodes
 fun joint_node(d: *gd.Document, skin: *gd.Skin, j: usize) res[*gd.Node, Error] {
     val node_i: usize         = skin.joints.data[j];
-    val nr:     opt[*gd.Node] = slice.get[gd.Node](d.nodes, node_i);
+    val nr:     opt[*gd.Node] = slice.get[gd.Node](?d.nodes, node_i);
     if (sel nr.none) { ret res[*gd.Node, Error].err{Error.model{ModelError.joint_node{node_i}}}; }
     ret res[*gd.Node, Error].ok{nr.some};
 }
@@ -156,7 +156,7 @@ fun joint_node(d: *gd.Document, skin: *gd.Skin, j: usize) res[*gd.Node, Error] {
 # ret:    ok, or an extract error
 fun build_skeleton(loaded: *gp.Loaded, a: *allo.Allocator, sk: *Skeleton) err[Error] {
     val d:  *gd.Document  = ?loaded.document;
-    val sr: opt[*gd.Skin] = slice.get[gd.Skin](d.skins, 0);
+    val sr: opt[*gd.Skin] = slice.get[gd.Skin](?d.skins, 0);
     if (sel sr.none) {
         sk.count = 0;
         ret err[Error].ok{};
@@ -302,7 +302,7 @@ fun build_clip(loaded: *gp.Loaded, skin: *gd.Skin, anim: *gd.Animation, pa: *all
         val gch:    *gd.AnimationChannel = ?anim.channels.data[ci];
         val target: opt[Channel]         = channel_target(skin, gch);
         if (sel target.some) {
-            val sr: opt[*gd.AnimationSampler] = slice.get[gd.AnimationSampler](anim.samplers, gch.sampler);
+            val sr: opt[*gd.AnimationSampler] = slice.get[gd.AnimationSampler](?anim.samplers, gch.sampler);
             if (sel sr.none) {
                 ret res[Animation, Error].err{Error.model{ModelError.sampler_index{gch.sampler}}};
             }
@@ -460,7 +460,7 @@ pub fun model_from_glb(d: *Device, data: *u8, len: usize) res[Model, Error] {
     }
 
     if (model.skeleton.count > 0) {
-        val sr: opt[*gd.Skin] = slice.get[gd.Skin](loaded.document.skins, 0);
+        val sr: opt[*gd.Skin] = slice.get[gd.Skin](?loaded.document.skins, 0);
         if (sel sr.some) {
             val skin:  *gd.Skin   = sr.some;
             val names: err[Error] =
@@ -788,7 +788,7 @@ test build__skeleton_and_animations_from_glb {
         ret 7;
     }
 
-    val srr: opt[*gd.Skin] = slice.get[gd.Skin](loaded.document.skins, 0);
+    val srr: opt[*gd.Skin] = slice.get[gd.Skin](?loaded.document.skins, 0);
     if (sel srr.none) {
         arena.dnit(?ar);
         ret 8;

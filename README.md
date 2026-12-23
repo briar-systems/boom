@@ -628,7 +628,7 @@ anything else its own source imports directly, under the project id:
 ```toml
 [dep.boom]
 git = "https://github.com/briar-systems/boom"
-version = "^0.58.0"
+version = "^0.59.0"
 ```
 
 `mach dep add . boom --git https://github.com/briar-systems/boom` writes that
@@ -652,7 +652,7 @@ mach test .
 mach test . -a tests
 ```
 
-boom requires mach 8 and builds against std 10. mach tests one artifact's
+boom requires mach 8.23.0 or later and builds against std 11. mach tests one artifact's
 closure, so the text fixture, which the library does not reach,
 runs under the test-only `tests` artifact. `test/selections/verify.sh` fails
 when a test declared under `src` is collected by neither run on any target.
