@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- glfw `^0.14.0`, audio `^0.14.1`, image `^0.10.0`, font `^0.12.0`, vk `^0.14.0`, gltf `^0.11.0`, blit `^0.18.0` are required.
+
 ## [0.58.0] - 2026-12-17
 
 ### Added
